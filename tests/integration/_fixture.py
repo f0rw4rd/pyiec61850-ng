@@ -26,6 +26,7 @@ import os
 import shutil
 import socket
 import subprocess
+import tempfile
 import time
 import unittest
 from typing import Optional
@@ -34,7 +35,9 @@ from pyiec61850.mms import MMSClient
 
 INTEGRATION_ENV = "PYIEC61850_INTEGRATION"
 TESTSERVER_OVERRIDE_ENV = "PYIEC61850_TESTSERVER"  # "host:port" to skip container mgmt
-IMAGE_TAG = "local/iec61850-testserver"
+# :v2 — the image now also ships tls_server_example; the tag bump forces a
+# rebuild on machines that still have the old image cached.
+IMAGE_TAG = "local/iec61850-testserver:v2"
 CONTAINER_NAME = "pyiec61850-integration-testsrv"
 HOST_PORT = 11102  # avoid clashing with local services
 CONTAINER_PORT = 102
@@ -93,7 +96,7 @@ def _port_open(host: str, port: int, timeout: float = 0.5) -> bool:
         return False
 
 
-def _wait_for_port(host: str, port: int, deadline: float) -> None:
+def _wait_for_port(host: str, port: int, deadline: float, make_client=None) -> None:
     """Wait until the server accepts a full MMS association, not just TCP.
 
     libiec61850's server starts listening on TCP before it is ready to
@@ -101,13 +104,18 @@ def _wait_for_port(host: str, port: int, deadline: float) -> None:
     accepts, early ``MMSClient.connect()`` calls can race and be
     rejected with ``connection-rejected``. Probe with an actual MMS
     handshake so the caller gets a truly ready server.
+
+    ``make_client(host, port)`` builds the probe client (defaults to a plain
+    MMSClient; the TLS fixture passes a TLS-configured factory).
     """
+    if make_client is None:
+        make_client = MMSClient
     while time.monotonic() < deadline:
         if _port_open(host, port):
             # TCP is up — try a full MMS association.
             try:
-                probe = MMSClient(host, port)
-                probe.connect(timeout=1000)
+                probe = make_client(host, port)
+                probe.connect(timeout=2000)
                 probe.disconnect()
                 return
             except Exception:
@@ -115,6 +123,21 @@ def _wait_for_port(host: str, port: int, deadline: float) -> None:
                 continue
         time.sleep(0.3)
     raise TimeoutError(f"{host}:{port} did not open within deadline")
+
+
+def require_native_or_skip():
+    """Skip unless PYIEC61850_INTEGRATION=1 and the C extension imports.
+
+    For integration tests that need the native binding but no server
+    (mirrors the first half of ``_skip_reason``). Returns the binding module.
+    """
+    if os.environ.get(INTEGRATION_ENV) != "1":
+        raise unittest.SkipTest(f"{INTEGRATION_ENV}=1 not set")
+    try:
+        import pyiec61850.pyiec61850 as iec61850
+    except ImportError as e:
+        raise unittest.SkipTest(f"pyiec61850 C extension not importable: {e}")
+    return iec61850
 
 
 def _skip_reason() -> Optional[str]:
@@ -162,6 +185,7 @@ class IntegrationServerCase(unittest.TestCase):
 
     host: str = "127.0.0.1"
     port: int = HOST_PORT
+    container_port: int = CONTAINER_PORT
     runtime: Optional[str] = None
     _own_container: bool = True
 
@@ -194,39 +218,65 @@ class IntegrationServerCase(unittest.TestCase):
                 cls.host,
                 cls.port,
                 deadline=time.monotonic() + STARTUP_TIMEOUT_SEC,
+                make_client=cls._make_client,
             )
             return
 
         cls._own_container = True
         cls.runtime = _which_runtime()
-        assert cls.runtime is not None  # guarded by _skip_reason
+        if cls.runtime is None:
+            # _skip_reason() does not check for a runtime when the
+            # PYIEC61850_TESTSERVER override is set, but fixtures that ignore
+            # the override (use_testserver_override=False) still need one.
+            raise unittest.SkipTest("no container runtime (podman/docker) on PATH")
 
-        cls._ensure_image_built()
-        cls._start_container()
+        cls._prepare()
+        try:
+            cls._ensure_image_built()
+            cls._start_container()
+        except subprocess.CalledProcessError as e:
+            # An unavailable environment (failed image build / container
+            # start) is a skip, never a failure.
+            raise unittest.SkipTest(f"container runtime failed: {e}\n{e.stderr or ''}")
+        cls.addClassCleanup(cls._stop_container)
         try:
             _wait_for_port(
                 cls.host,
                 cls.port,
                 deadline=time.monotonic() + STARTUP_TIMEOUT_SEC,
+                make_client=cls._make_client,
             )
         except TimeoutError:
-            logs = _run(cls.runtime, "logs", cls.container_name, check=False).stdout
-            cls._stop_container()
+            logs = _run(cls.runtime, "logs", cls.container_name, check=False)
             raise unittest.SkipTest(
-                f"test server did not accept connections in time. Logs:\n{logs}"
+                "test server did not accept connections in time. "
+                f"Logs:\n{logs.stdout}\n{logs.stderr}"
             )
 
+    # ------------------------------------------------------------------
+    # Subclass hooks
+    # ------------------------------------------------------------------
+
     @classmethod
-    def tearDownClass(cls) -> None:
-        if cls._own_container and cls.runtime is not None:
-            cls._stop_container()
+    def _make_client(cls, host: str, port: int) -> MMSClient:
+        """Build the client used for readiness probes and per-test setUp."""
+        return MMSClient(host, port)
+
+    @classmethod
+    def _prepare(cls) -> None:
+        """Runs before the container is started (own-container path only)."""
+
+    @classmethod
+    def _extra_run_args(cls) -> list:
+        """Extra arguments for the container ``run`` command."""
+        return []
 
     # ------------------------------------------------------------------
     # Per-test connected client
     # ------------------------------------------------------------------
 
     def setUp(self) -> None:
-        self.client = MMSClient(self.host, self.port)
+        self.client = self._make_client(self.host, self.port)
         self.client.connect()
 
     def tearDown(self) -> None:
@@ -274,7 +324,8 @@ class IntegrationServerCase(unittest.TestCase):
             "--name",
             cls.container_name,
             "-p",
-            f"{cls.port}:{CONTAINER_PORT}",
+            f"{cls.port}:{cls.container_port}",
+            *cls._extra_run_args(),
         ]
         if cls.server_entrypoint:
             args += ["--entrypoint", cls.server_entrypoint]
@@ -312,3 +363,155 @@ class ControlServerCase(IntegrationServerCase):
     port = CONTROL_HOST_PORT
     server_entrypoint = "/usr/local/bin/server_example_control"
     use_testserver_override = False
+
+
+# ---------------------------------------------------------------------------
+# TLS server (libiec61850 tls_server_example) — same simpleIOGenericIO model
+# as basic_io, but MMS-over-TLS with mutual authentication.
+# ---------------------------------------------------------------------------
+TLS_HOST_PORT = 11382
+TLS_CONTAINER_PORT = 3782  # libiec61850 SECURE_TCP_PORT default
+
+
+def generate_tls_certs(cert_dir: str) -> None:
+    """Generate a fresh CA + server + client certificate set with openssl.
+
+    File names match what ``tls_server_example`` hard-codes (it loads
+    server_CA1_1.key/pem, root_CA1.pem and pins client_CA1_1/2.pem from its
+    working directory). Upstream's bundled demo certificates are not used
+    because the client certificate expired in 2022.
+    """
+
+    def ossl(*args: str) -> None:
+        subprocess.run(
+            ["openssl", *args],
+            cwd=cert_dir,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+
+    # CA
+    ossl(
+        "req",
+        "-x509",
+        "-newkey",
+        "rsa:2048",
+        "-nodes",
+        "-days",
+        "30",
+        "-keyout",
+        "ca.key",
+        "-out",
+        "root_CA1.pem",
+        "-subj",
+        "/CN=pyiec61850 test CA",
+    )
+    # Server certificate (CN=localhost; libiec61850 does not verify hostnames)
+    ossl(
+        "req",
+        "-newkey",
+        "rsa:2048",
+        "-nodes",
+        "-keyout",
+        "server_CA1_1.key",
+        "-out",
+        "server.csr",
+        "-subj",
+        "/CN=localhost",
+    )
+    ossl(
+        "x509",
+        "-req",
+        "-in",
+        "server.csr",
+        "-days",
+        "30",
+        "-CA",
+        "root_CA1.pem",
+        "-CAkey",
+        "ca.key",
+        "-CAcreateserial",
+        "-out",
+        "server_CA1_1.pem",
+    )
+    # Client certificate
+    ossl(
+        "req",
+        "-newkey",
+        "rsa:2048",
+        "-nodes",
+        "-keyout",
+        "client_CA1_1.key",
+        "-out",
+        "client.csr",
+        "-subj",
+        "/CN=pyiec61850 test client",
+    )
+    ossl(
+        "x509",
+        "-req",
+        "-in",
+        "client.csr",
+        "-days",
+        "30",
+        "-CA",
+        "root_CA1.pem",
+        "-CAkey",
+        "ca.key",
+        "-out",
+        "client_CA1_1.pem",
+    )
+    # The example insists on loading a second allowed client certificate.
+    shutil.copyfile(
+        os.path.join(cert_dir, "client_CA1_1.pem"),
+        os.path.join(cert_dir, "client_CA1_2.pem"),
+    )
+
+
+class TLSServerCase(IntegrationServerCase):
+    """Brings up libiec61850's ``tls_server_example`` once per class.
+
+    Generates a fresh certificate set on the host, mounts it into the
+    container as the server's working directory (the example loads its
+    certificates from CWD), and connects with a TLS-configured MMSClient.
+    Requires ``openssl`` on the host; skips otherwise.
+    """
+
+    container_name = "pyiec61850-integration-tls"
+    port = TLS_HOST_PORT
+    container_port = TLS_CONTAINER_PORT
+    server_entrypoint = "/usr/local/bin/tls_server_example"
+    use_testserver_override = False
+    certs_dir: Optional[str] = None
+
+    @classmethod
+    def tls_config(cls):
+        from pyiec61850.mms.tls import TLSConfig
+
+        assert cls.certs_dir is not None
+        return TLSConfig(
+            own_cert=os.path.join(cls.certs_dir, "client_CA1_1.pem"),
+            own_key=os.path.join(cls.certs_dir, "client_CA1_1.key"),
+            ca_certs=[os.path.join(cls.certs_dir, "root_CA1.pem")],
+        )
+
+    @classmethod
+    def _make_client(cls, host: str, port: int) -> MMSClient:
+        return MMSClient(host, port, tls=cls.tls_config())
+
+    @classmethod
+    def _prepare(cls) -> None:
+        if shutil.which("openssl") is None:
+            raise unittest.SkipTest("openssl not on PATH (needed to generate TLS certs)")
+        cls.certs_dir = tempfile.mkdtemp(prefix="pyiec61850-tls-certs-")
+        cls.addClassCleanup(shutil.rmtree, cls.certs_dir, ignore_errors=True)
+        try:
+            generate_tls_certs(cls.certs_dir)
+        except subprocess.CalledProcessError as e:
+            raise unittest.SkipTest(f"openssl cert generation failed: {e}")
+
+    @classmethod
+    def _extra_run_args(cls) -> list:
+        # :z — SELinux relabel flag; ignored where irrelevant.
+        return ["-v", f"{cls.certs_dir}:/certs:z", "-w", "/certs"]

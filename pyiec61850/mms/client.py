@@ -61,13 +61,16 @@ from .tls import (
     create_tls_connection,
     destroy_tls_configuration,
 )
+from .types import VariableSpec
 from .utils import (
     IdentityGuard,
     LinkedListGuard,
     MmsErrorGuard,
+    MmsVariableSpecGuard,
     mms_value_to_python,
     safe_mms_value_delete,
     unpack_result,
+    variable_spec_to_python,
 )
 
 _FC_NAMES = (
@@ -93,6 +96,28 @@ _FC_NAMES = (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _resolve_reference_fc(reference: str, fc: Any) -> tuple:
+    """Resolve the (reference, fc) pair shared by read/write/spec methods.
+
+    Strips an optional trailing "[FC]" suffix from *reference* (using it as
+    the fc when none was passed) and resolves *fc* — an int, a two-letter
+    string, or None (defaults to ST) — to the native IEC61850_FC_* constant.
+    """
+    if reference.endswith("]") and "[" in reference:
+        ref_body, suffix = reference.rsplit("[", 1)
+        suffix = suffix[:-1]
+        if suffix in _FC_NAMES:
+            reference = ref_body
+            if fc is None:
+                fc = suffix
+
+    if fc is None:
+        fc = iec61850.IEC61850_FC_ST
+    elif isinstance(fc, str):
+        fc = getattr(iec61850, f"IEC61850_FC_{fc.upper()}", iec61850.IEC61850_FC_ST)
+    return reference, fc
 
 
 @dataclass
@@ -277,14 +302,15 @@ class MMSClient:
                 error = result
 
             if error != iec61850.IED_ERROR_OK:
-                error_msg = self._get_error_string(error)
-                self._cleanup()
-                raise ConnectionFailedError(host, port, error_msg)
+                raise ConnectionFailedError(host, port, self._get_error_string(error))
 
             logger.info(f"Connected to MMS server at {host}:{port}")
             return True
 
         except ConnectionFailedError:
+            # Single cleanup site for every failure path in the try block
+            # (connect error, missing MmsConnection, ...). Idempotent.
+            self._cleanup()
             raise
         except Exception as e:
             self._cleanup()
@@ -562,19 +588,7 @@ class MMSClient:
         """
         self._ensure_connected()
 
-        # Parse optional [FC] suffix in the reference.
-        if reference.endswith("]") and "[" in reference:
-            ref_body, suffix = reference.rsplit("[", 1)
-            suffix = suffix[:-1]
-            if suffix in _FC_NAMES:
-                reference = ref_body
-                if fc is None:
-                    fc = suffix
-
-        if fc is None:
-            fc = iec61850.IEC61850_FC_ST
-        elif isinstance(fc, str):
-            fc = getattr(iec61850, f"IEC61850_FC_{fc.upper()}", iec61850.IEC61850_FC_ST)
+        reference, fc = _resolve_reference_fc(reference, fc)
 
         mms_value = None
         try:
@@ -603,6 +617,57 @@ class MMSClient:
             # Issue #5: Proper MmsValue cleanup
             if mms_value:
                 safe_mms_value_delete(mms_value)
+
+    def get_variable_spec(self, reference: str, fc: Any = None) -> VariableSpec:
+        """
+        Read the type specification of a variable by reference.
+
+        Uses IedConnection_getVariableSpecification and converts the native
+        MmsVariableSpecification tree (previously an opaque, un-freeable
+        pointer in the raw bindings) into a VariableSpec dataclass,
+        guaranteeing the native spec is destroyed.
+
+        Args:
+            reference: Full object reference (e.g., "device/LN.DO.DA").
+                May include a trailing "[FC]" suffix which is parsed and
+                stripped, same as read_value().
+            fc: Functional constraint (int, two-letter string, or None;
+                defaults to ST).
+
+        Returns:
+            VariableSpec describing the variable's type (recursively for
+            structures and arrays).
+
+        Raises:
+            NotConnectedError: If not connected
+            ReadError: If the specification cannot be read
+        """
+        self._ensure_connected()
+
+        reference, fc = _resolve_reference_fc(reference, fc)
+
+        try:
+            result = iec61850.IedConnection_getVariableSpecification(
+                self._connection, reference, fc
+            )
+            spec, error, ok = unpack_result(result)
+
+            if not ok:
+                raise ReadError(f"Get variable spec failed: {self._get_error_string(error)}")
+
+            with MmsVariableSpecGuard(spec) as guard:
+                converted = variable_spec_to_python(guard.spec)
+
+            if converted is None:
+                raise ReadError(f"No variable specification returned for {reference}")
+            return converted
+
+        except NotConnectedError:
+            raise
+        except ReadError:
+            raise
+        except Exception as e:
+            raise ReadError(f"Failed to get variable spec for {reference}: {e}")
 
     def read_dataset(self, dataset_ref: str) -> List[Any]:
         """
@@ -795,19 +860,7 @@ class MMSClient:
         """
         self._ensure_connected()
 
-        # Parse optional [FC] suffix in the reference (mirrors read_value).
-        if reference.endswith("]") and "[" in reference:
-            ref_body, suffix = reference.rsplit("[", 1)
-            suffix = suffix[:-1]
-            if suffix in _FC_NAMES:
-                reference = ref_body
-                if fc is None:
-                    fc = suffix
-
-        if fc is None:
-            fc = iec61850.IEC61850_FC_ST
-        elif isinstance(fc, str):
-            fc = getattr(iec61850, f"IEC61850_FC_{fc.upper()}", iec61850.IEC61850_FC_ST)
+        reference, fc = _resolve_reference_fc(reference, fc)
 
         mms_value = None
         try:

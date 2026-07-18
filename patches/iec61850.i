@@ -6,10 +6,24 @@
 %ignore LogicalNode_hasUnbufferedReports(LogicalNode* node);
 %ignore MmsConnection_setIsoConnectionParameters(MmsConnection self, IsoConnectionParameters* params);
 %include "stdint.i"
+
+/* PAL_API is the HAL export macro (hal_base.h). SWIG does not follow nested
+ * #includes, so define it away before parsing tls_config.h. */
+#define PAL_API
+
+/* Every wheel build vendors mbedTLS (Dockerfile / build-wheel.yml), so the C
+ * library is compiled with -DCONFIG_MMS_SUPPORT_TLS=1. SWIG does not see that
+ * cmake definition; without this the #ifndef fallback in
+ * iso_connection_parameters.h wraps the constant as 0 and the Python module
+ * misreports TLS as unsupported (discussion #21). */
+#define CONFIG_MMS_SUPPORT_TLS 1
+
 %{
 #include <iec61850_client.h>
 #include <iec61850_model.h>
 #include <iec61850_server.h>
+#include <tls_config.h>
+#include <mms_type_spec.h>
 ModelNode* toModelNode(LogicalNode * ln)
 {
     return (ModelNode*) ln;
@@ -226,6 +240,18 @@ DataObject* toDataObject(ModelNode * MN)
     }
 }
 
+%typemap(check) TLSConfiguration {
+    if (!$1 && strstr("$symname", "_destroy") == NULL) {
+        SWIG_exception_fail(SWIG_ValueError, "TLSConfiguration is NULL");
+    }
+}
+
+%typemap(check) MmsVariableSpecification* {
+    if (!$1 && strstr("$symname", "_destroy") == NULL) {
+        SWIG_exception_fail(SWIG_ValueError, "MmsVariableSpecification is NULL");
+    }
+}
+
 /* Sampled Values opaque handles (same $symname destroy-guard as GOOSE). */
 %typemap(check) SVReceiver {
     if (!$1 && strstr("$symname", "_destroy") == NULL) {
@@ -320,6 +346,35 @@ DataObject* toDataObject(ModelNode * MN)
     }
 }
 
+/* Certificate/key/CRL paths (tls_config.h), config files (ConfigFileParser,
+ * MmsConnection file services). */
+%typemap(check) const char* filename {
+    if (!$1 || strlen($1) == 0) {
+        SWIG_exception_fail(SWIG_ValueError, "filename must not be empty or NULL");
+    }
+}
+
+/* Model-node / structure-element names: child lookups in mms_type_spec.h
+ * (strcmp on NULL segfaults) and the dynamic-model *_create functions. */
+%typemap(check) const char* name {
+    if (!$1 || strlen($1) == 0) {
+        SWIG_exception_fail(SWIG_ValueError, "name must not be empty or NULL");
+    }
+}
+
+/* Child lookup paths in mms_type_spec.h. */
+%typemap(check) const char* childId {
+    if (!$1 || strlen($1) == 0) {
+        SWIG_exception_fail(SWIG_ValueError, "childId must not be empty or NULL");
+    }
+}
+
+%typemap(check) const char* nameId {
+    if (!$1 || strlen($1) == 0) {
+        SWIG_exception_fail(SWIG_ValueError, "nameId must not be empty or NULL");
+    }
+}
+
 /* --- 3. Safe _destroy functions ---
  * Make destroy/delete calls no-op on NULL instead of segfaulting. */
 
@@ -384,6 +439,14 @@ DataObject* toDataObject(ModelNode * MN)
 }
 
 %exception SVSubscriber_destroy {
+    if (arg1) { $action }
+}
+
+%exception TLSConfiguration_destroy {
+    if (arg1) { $action }
+}
+
+%exception MmsVariableSpecification_destroy {
     if (arg1) { $action }
 }
 
@@ -470,11 +533,37 @@ DataObject* toDataObject(ModelNode * MN)
     }
 }
 
+%exception TLSConfiguration_create {
+    $action
+    if (!result) {
+        PyErr_SetString(PyExc_RuntimeError, "TLSConfiguration_create returned NULL");
+        SWIG_fail;
+    }
+}
+
 /* ================================================================
  * End of NULL-safety typemaps
  * ================================================================ */
 
 %include "libiec61850_common_api.h"
+
+/* --- TLS configuration (tls_config.h) ---
+ * The event-handler callback is a raw C function pointer with no director
+ * glue, and TLSConnection objects are only reachable from inside that
+ * callback, so both are unusable from Python. The from-buffer certificate
+ * variants take (uint8_t*, int) pairs that SWIG cannot fill from Python
+ * without dedicated typemaps; use the *FromFile variants instead. */
+%ignore TLSConfiguration_setEventHandler;
+%ignore TLSConnection_getPeerAddress;
+%ignore TLSConnection_getPeerCertificate;
+%ignore TLSConnection_getTLSVersion;
+%ignore TLSConfiguration_setOwnCertificate;
+%ignore TLSConfiguration_setOwnKey;
+%ignore TLSConfiguration_addAllowedCertificate;
+%ignore TLSConfiguration_addCACertificate;
+%ignore TLSConfiguration_addCRL;
+%include "tls_config.h"
+
 %include "iec61850_client.h"
 %include "iso_connection_parameters.h"
 %include "mms_client_connection.h"
@@ -482,6 +571,37 @@ DataObject* toDataObject(ModelNode * MN)
 %include "iec61850_common.h"
 %include "mms_value.h"
 %include "mms_common.h"
+
+/* --- MMS type specifications (mms_type_spec.h) ---
+ * Wraps the result of IedConnection_getVariableSpecification /
+ * MmsConnection_getVariableAccessAttributes, which was previously an opaque,
+ * un-freeable pointer (guaranteed leak). NOTE: only the top-level
+ * specification is owned by the caller; child specifications returned by
+ * getChildSpecificationByName/ByIndex/getArrayElementSpecification and the
+ * MmsValue from getChildValue are internal references and must NOT be
+ * destroyed/deleted. */
+
+/* Return the looked-up structure-element index as a second tuple element
+ * (spec, index); index is -1 when the element was not found. */
+%typemap(in, numinputs=0) int* index (int temp) {
+    temp = -1;
+    $1 = &temp;
+}
+
+%typemap(argout) int* index {
+    PyObject *index_obj = PyLong_FromLong((long)*$1);
+    PyObject *old_result = $result;
+
+    $result = PyTuple_New(2);
+    PyTuple_SetItem($result, 0, old_result);
+    PyTuple_SetItem($result, 1, index_obj);
+}
+
+%include "mms_type_spec.h"
+
+/* Scope the (spec, index) tuple-return typemap to mms_type_spec.h only, so a
+ * future header with an `int* index` parameter keeps normal semantics. */
+%clear int* index;
 %include "iec61850_model.h"
 %include "iec61850_server.h"
 %include "iec61850_dynamic_model.h"

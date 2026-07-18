@@ -221,6 +221,42 @@ with MMSClient() as client:
         print(f"Connection failed: {e}")
 ```
 
+### MMS over TLS
+
+The wheels ship libiec61850 with mbedTLS compiled in. Configure TLS with
+`TLSConfig` and pass it to the client — both server-authentication-only and
+mutual TLS are supported:
+
+```python
+from pyiec61850.mms import MMSClient
+from pyiec61850.mms.tls import TLSConfig, TLSVersion
+
+tls = TLSConfig(
+    own_cert="client.pem",          # omit cert+key for server-auth-only TLS
+    own_key="client-key.pem",
+    ca_certs=["ca.pem"],
+    min_version=TLSVersion.TLS_1_2,
+)
+
+with MMSClient("192.168.1.100", tls=tls) as client:  # default TLS port 3782
+    print(client.get_logical_devices())
+```
+
+The raw `TLSConfiguration_*` API (`TLSConfiguration_create`,
+`TLSConfiguration_setOwnCertificateFromFile`, …) is also exposed for
+low-level use, e.g. for `IedServer_createWithTlsSupport`.
+
+### Variable Type Introspection
+
+`get_variable_spec()` reads a variable's MMS type specification (recursively
+for structures and arrays) and returns a plain dataclass:
+
+```python
+spec = client.get_variable_spec("simpleIOGenericIO/GGIO1.AnIn1.mag[MX]")
+print(spec.type_name)                    # "STRUCTURE"
+print([c.name for c in spec.children])   # ["f"]
+```
+
 ### Safe Utilities for Raw Bindings
 
 If you need to use raw bindings, use the safe utilities:

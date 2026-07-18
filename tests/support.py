@@ -101,6 +101,7 @@ _TUPLE_RETURN_OK = (
     "IedConnection_getDataDirectory",
     "IedConnection_getDataDirectoryFC",
     "IedConnection_getDataSetDirectory",
+    "IedConnection_getVariableSpecification",
 )
 
 _cached_symbols: frozenset[str] | None = None

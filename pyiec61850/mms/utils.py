@@ -23,6 +23,8 @@ Usage:
 import logging
 from typing import Any, Generator, List, Optional, Union
 
+from .types import MmsType, VariableSpec
+
 try:
     import pyiec61850.pyiec61850 as iec61850
 
@@ -253,6 +255,32 @@ def safe_mms_value_delete(value: Any) -> None:
         logger.debug(f"MmsValue_delete error: {e}")
 
 
+def safe_variable_spec_destroy(spec: Any) -> None:
+    """
+    Safely destroy an MmsVariableSpecification object (recursive).
+
+    Only the TOP-LEVEL specification returned by
+    IedConnection_getVariableSpecification / MmsConnection_getVariableAccessAttributes
+    is owned by the caller. Child specifications obtained via
+    MmsVariableSpecification_getChildSpecificationByName/ByIndex or
+    getArrayElementSpecification are internal references and must NOT be
+    passed to this function.
+
+    Args:
+        spec: MmsVariableSpecification pointer (can be None)
+    """
+    _ensure_library()
+
+    if not spec:
+        return
+
+    try:
+        if hasattr(iec61850, "MmsVariableSpecification_destroy"):
+            iec61850.MmsVariableSpecification_destroy(spec)
+    except Exception as e:
+        logger.debug(f"MmsVariableSpecification_destroy error: {e}")
+
+
 # =============================================================================
 # Context Managers for Automatic Cleanup (Issue #3, #4, #5)
 # =============================================================================
@@ -316,6 +344,39 @@ class MmsValueGuard:
             safe_mms_value_delete(self.value)
             self._deleted = True
         self.value = None
+        return False
+
+
+class MmsVariableSpecGuard:
+    """
+    Context manager for a caller-owned MmsVariableSpecification.
+
+    Automatically destroys the specification (recursively) on exit. Use only
+    for the top-level specification returned by
+    IedConnection_getVariableSpecification — child specifications are internal
+    references owned by their parent (see safe_variable_spec_destroy).
+
+    Example:
+        spec, err = iec61850.IedConnection_getVariableSpecification(
+            conn, ref, fc)
+        with MmsVariableSpecGuard(spec) as guard:
+            if guard.spec:
+                print(iec61850.MmsVariableSpecification_getType(guard.spec))
+        # Specification is automatically destroyed here
+    """
+
+    def __init__(self, spec: Any):
+        self.spec = spec
+        self._destroyed = False
+
+    def __enter__(self) -> "MmsVariableSpecGuard":
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> bool:
+        if not self._destroyed and self.spec:
+            safe_variable_spec_destroy(self.spec)
+            self._destroyed = True
+        self.spec = None
         return False
 
 
@@ -614,3 +675,67 @@ def python_to_mms_value(value: Any) -> Any:
             f"Cannot convert {type(value).__name__} to MmsValue. "
             f"Supported types: bool, int, float, str"
         )
+
+
+# =============================================================================
+# MmsVariableSpecification -> Python conversion
+# =============================================================================
+
+
+def _mms_type_name(mms_type: int) -> str:
+    """Human-readable name for an MMS type id, via the binding-backed MmsType
+    enum (single source of truth — its values track the live binding)."""
+    try:
+        return MmsType(mms_type).name
+    except ValueError:
+        return f"UNKNOWN({mms_type})"
+
+
+def variable_spec_to_python(spec: Any) -> Optional[VariableSpec]:
+    """
+    Convert a native MmsVariableSpecification tree to a VariableSpec dataclass.
+
+    Reads the whole tree eagerly, so the returned value stays valid after the
+    native specification is destroyed. The caller keeps ownership of the
+    native spec (destroy it with safe_variable_spec_destroy / MmsVariableSpecGuard);
+    child specs visited during recursion are internal references and are not
+    destroyed here.
+
+    Args:
+        spec: MmsVariableSpecification pointer from pyiec61850
+
+    Returns:
+        VariableSpec, or None if spec is None
+
+    Raises:
+        LibraryNotFoundError: If pyiec61850 is not available
+    """
+    _ensure_library()
+
+    if not spec:
+        return None
+
+    mms_type = iec61850.MmsVariableSpecification_getType(spec)
+    name = iec61850.MmsVariableSpecification_getName(spec)
+    size = iec61850.MmsVariableSpecification_getSize(spec)
+
+    children = []
+    if mms_type == _mms_const("MMS_STRUCTURE", _MMS_STRUCTURE):
+        for i in range(max(size, 0)):
+            child = iec61850.MmsVariableSpecification_getChildSpecificationByIndex(spec, i)
+            converted = variable_spec_to_python(child)
+            if converted is not None:
+                children.append(converted)
+    elif mms_type == _mms_const("MMS_ARRAY", _MMS_ARRAY):
+        element = iec61850.MmsVariableSpecification_getArrayElementSpecification(spec)
+        converted = variable_spec_to_python(element)
+        if converted is not None:
+            children.append(converted)
+
+    return VariableSpec(
+        name=name,
+        mms_type=int(mms_type),
+        type_name=_mms_type_name(int(mms_type)),
+        size=int(size),
+        children=children,
+    )

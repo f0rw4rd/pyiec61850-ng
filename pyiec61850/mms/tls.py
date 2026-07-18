@@ -15,13 +15,14 @@ Example:
         ca_certs=["ca.pem"],
     )
 
-    with MMSClient() as client:
-        client.connect_tls("192.168.1.100", 3782, tls)
+    with MMSClient(host="192.168.1.100", tls=tls) as client:
+        print(client.get_logical_devices())
 """
 
 import logging
 from dataclasses import dataclass, field
-from typing import Any, Dict, List
+from enum import IntEnum
+from typing import Any, Dict, List, Optional
 
 try:
     import pyiec61850.pyiec61850 as iec61850
@@ -57,6 +58,24 @@ class TLSConfigError(TLSError):
         super().__init__(message)
 
 
+def _c(name: str, fallback: int) -> int:
+    """Get constant from SWIG bindings with hardcoded fallback (as in types.py)."""
+    if _HAS_IEC61850:
+        return getattr(iec61850, name, fallback)
+    return fallback
+
+
+class TLSVersion(IntEnum):
+    """TLS protocol versions (from tls_config.h TLSConfigVersion enum)."""
+
+    NOT_SELECTED = _c("TLS_VERSION_NOT_SELECTED", 0)
+    SSL_3_0 = _c("TLS_VERSION_SSL_3_0", 3)
+    TLS_1_0 = _c("TLS_VERSION_TLS_1_0", 4)
+    TLS_1_1 = _c("TLS_VERSION_TLS_1_1", 5)
+    TLS_1_2 = _c("TLS_VERSION_TLS_1_2", 6)
+    TLS_1_3 = _c("TLS_VERSION_TLS_1_3", 7)
+
+
 @dataclass
 class TLSConfig:
     """
@@ -64,28 +83,74 @@ class TLSConfig:
 
     Wraps libiec61850 TLSConfiguration with certificate and key paths.
 
+    For server-authentication-only TLS, provide just ``ca_certs``. For mutual
+    TLS, additionally provide ``own_cert`` and ``own_key`` (they must be given
+    together).
+
     Attributes:
         own_cert: Path to own certificate (PEM format)
         own_key: Path to own private key (PEM format)
+        key_password: Password of the private key, or None if not protected
         ca_certs: List of paths to CA certificate files
+        allowed_certs: List of paths to explicitly allowed peer certificates
+            (used with allow_only_known_certs certificate pinning)
         chain_validation: Whether to validate certificate chain
         allow_only_known_certs: Only allow connections to known certificates
+        min_version: Minimum allowed TLS version (None = library default)
+        max_version: Maximum allowed TLS version (None = library default)
     """
 
     own_cert: str = ""
     own_key: str = ""
+    key_password: Optional[str] = None
     ca_certs: List[str] = field(default_factory=list)
+    allowed_certs: List[str] = field(default_factory=list)
     chain_validation: bool = True
     allow_only_known_certs: bool = False
+    min_version: Optional[TLSVersion] = None
+    max_version: Optional[TLSVersion] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "own_cert": self.own_cert,
             "own_key": self.own_key,
+            "key_password": self.key_password,
             "ca_certs": self.ca_certs,
+            "allowed_certs": self.allowed_certs,
             "chain_validation": self.chain_validation,
             "allow_only_known_certs": self.allow_only_known_certs,
+            "min_version": self.min_version,
+            "max_version": self.max_version,
         }
+
+
+def _apply_config(tls_config: Any, config: TLSConfig) -> None:
+    """Apply a TLSConfig to a native TLSConfiguration, raising on bad files."""
+    if config.own_cert:
+        if not iec61850.TLSConfiguration_setOwnCertificateFromFile(tls_config, config.own_cert):
+            raise TLSConfigError(f"failed to load own certificate: {config.own_cert}")
+        if not iec61850.TLSConfiguration_setOwnKeyFromFile(
+            tls_config, config.own_key, config.key_password
+        ):
+            raise TLSConfigError(f"failed to load own key: {config.own_key}")
+
+    for ca_cert in config.ca_certs:
+        if not iec61850.TLSConfiguration_addCACertificateFromFile(tls_config, ca_cert):
+            raise TLSConfigError(f"failed to load CA certificate: {ca_cert}")
+
+    for allowed_cert in config.allowed_certs:
+        if not iec61850.TLSConfiguration_addAllowedCertificateFromFile(tls_config, allowed_cert):
+            raise TLSConfigError(f"failed to load allowed certificate: {allowed_cert}")
+
+    iec61850.TLSConfiguration_setChainValidation(tls_config, config.chain_validation)
+    iec61850.TLSConfiguration_setAllowOnlyKnownCertificates(
+        tls_config, config.allow_only_known_certs
+    )
+
+    if config.min_version is not None:
+        iec61850.TLSConfiguration_setMinTlsVersion(tls_config, int(config.min_version))
+    if config.max_version is not None:
+        iec61850.TLSConfiguration_setMaxTlsVersion(tls_config, int(config.max_version))
 
 
 def create_tls_configuration(config: TLSConfig) -> Any:
@@ -108,36 +173,40 @@ def create_tls_configuration(config: TLSConfig) -> Any:
     if not hasattr(iec61850, "TLSConfiguration_create"):
         raise TLSError("TLS not available in SWIG bindings (requires libiec61850 with TLS)")
 
-    if not config.own_cert:
-        raise TLSConfigError("own_cert is required")
-    if not config.own_key:
-        raise TLSConfigError("own_key is required")
+    # own_cert/own_key come as a pair: mutual TLS needs both, server-auth-only
+    # TLS needs neither.
+    if config.own_cert and not config.own_key:
+        raise TLSConfigError("own_key is required when own_cert is set")
+    if config.own_key and not config.own_cert:
+        raise TLSConfigError("own_cert is required when own_key is set")
 
+    # With chain validation on (the default) and no CA certificates, every
+    # handshake would fail with an opaque connection error; surface the
+    # misconfiguration at config time instead. chain_validation=False is the
+    # explicit opt-out for certificate pinning (allowed_certs) or
+    # encryption-only setups.
+    if config.chain_validation and not config.ca_certs:
+        raise TLSConfigError(
+            "ca_certs is required when chain_validation is enabled (the default); "
+            "pass chain_validation=False for certificate pinning via allowed_certs"
+        )
+
+    tls_config = None
     try:
         tls_config = iec61850.TLSConfiguration_create()
         if not tls_config:
             raise TLSError("Failed to create TLSConfiguration")
 
-        # Set own certificate and key
-        iec61850.TLSConfiguration_setOwnCertificateFromFile(tls_config, config.own_cert)
-        iec61850.TLSConfiguration_setOwnKeyFromFile(tls_config, config.own_key, None)
-
-        # Add CA certificates
-        for ca_cert in config.ca_certs:
-            iec61850.TLSConfiguration_addCACertificateFromFile(tls_config, ca_cert)
-
-        # Configure chain validation
-        iec61850.TLSConfiguration_setChainValidation(tls_config, config.chain_validation)
-        iec61850.TLSConfiguration_setAllowOnlyKnownCertificates(
-            tls_config, config.allow_only_known_certs
-        )
+        _apply_config(tls_config, config)
 
         logger.info("TLS configuration created successfully")
         return tls_config
 
-    except (TLSError, TLSConfigError):
-        raise
     except Exception as e:
+        # Don't leak a half-configured native object.
+        destroy_tls_configuration(tls_config)
+        if isinstance(e, (TLSError, TLSConfigError)):
+            raise
         raise TLSError(f"Failed to create TLS configuration: {e}")
 
 

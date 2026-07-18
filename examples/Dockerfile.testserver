@@ -42,7 +42,14 @@ RUN cp build/examples/server_example_basic_io/server_example_basic_io /usr/local
     cp build/examples/server_example_goose/server_example_goose /usr/local/bin/ && \
     cp build/examples/server_example_config_file/server_example_config_file /usr/local/bin/ && \
     cp build/examples/server_example_control/server_example_control /usr/local/bin/ && \
-    cp build/examples/server_example_61400_25/server_example_61400_25 /usr/local/bin/
+    cp build/examples/server_example_61400_25/server_example_61400_25 /usr/local/bin/ && \
+    cp build/examples/tls_server_example/tls_server_example /usr/local/bin/
+
+# The TLS server example loads its certificates (server_CA1_1.key/pem,
+# root_CA1.pem, client_CA1_1.pem, client_CA1_2.pem) from the working
+# directory. The integration fixture mounts freshly generated certs at
+# /certs and starts the container with -w /certs.
+RUN mkdir -p /certs
 
 # Copy model files if they exist
 RUN find examples -name "*.cfg" -o -name "*.cid" | xargs -I {} cp {} /etc/iec61850/ || true

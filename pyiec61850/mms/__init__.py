@@ -79,8 +79,8 @@ from .logging_service import (
 
 # New feature modules
 from .reporting import RCBConfig, Report, ReportClient, ReportConfigError, ReportEntry, ReportError
-from .tls import TLSConfig, TLSConfigError, TLSError, create_tls_configuration
-from .types import FC, ACSIClass, MmsType
+from .tls import TLSConfig, TLSConfigError, TLSError, TLSVersion, create_tls_configuration
+from .types import FC, ACSIClass, MmsType, VariableSpec
 
 # Safe utility functions
 from .utils import (
@@ -89,6 +89,7 @@ from .utils import (
     LinkedListGuard,
     MmsErrorGuard,
     MmsValueGuard,
+    MmsVariableSpecGuard,
     cleanup_all,
     # MmsValue <-> Python conversion
     mms_value_to_python,
@@ -105,8 +106,11 @@ from .utils import (
     safe_mms_value_delete,
     # Issue #2 fix: Safe string conversion
     safe_to_char_p,
+    # MmsVariableSpecification cleanup + conversion
+    safe_variable_spec_destroy,
     # Helper functions
     unpack_result,
+    variable_spec_to_python,
 )
 
 __all__ = [
@@ -146,6 +150,7 @@ __all__ = [
     "LogQueryError",
     # TLS
     "TLSConfig",
+    "TLSVersion",
     "TLSError",
     "TLSConfigError",
     "create_tls_configuration",
@@ -162,12 +167,17 @@ __all__ = [
     "MmsValueGuard",
     "MmsErrorGuard",
     "IdentityGuard",
+    "MmsVariableSpecGuard",
     # Helpers
     "unpack_result",
     "cleanup_all",
     # MmsValue conversion
     "mms_value_to_python",
     "python_to_mms_value",
+    # Variable specifications
+    "safe_variable_spec_destroy",
+    "variable_spec_to_python",
+    "VariableSpec",
     # GoCB
     "GoCBClient",
     "GoCBInfo",

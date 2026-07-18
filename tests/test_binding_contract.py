@@ -39,21 +39,9 @@ _BINDING_MODULE = "pyiec61850.pyiec61850"
 # Names the wrappers reference that are NOT in the binding but are KNOWN and
 # accepted, each with a one-line justification. Remove an entry once the
 # underlying gap is fixed (e.g. SV symbols appear once SV is wrapped).
-_TLS_REASON = (
-    "TLS cert/key configuration needs a libiec61850 build with TLS support; "
-    "guarded at runtime by hasattr(iec61850, 'TLSConfiguration_create'). "
-    "Unsupported in the shipped build."
-)
-KNOWN_OPTIONAL: dict[str, str] = dict.fromkeys(
-    (
-        "TLSConfiguration_setOwnCertificateFromFile",
-        "TLSConfiguration_setOwnKeyFromFile",
-        "TLSConfiguration_addCACertificateFromFile",
-        "TLSConfiguration_setChainValidation",
-        "TLSConfiguration_setAllowOnlyKnownCertificates",
-    ),
-    _TLS_REASON,
-)
+# (The TLSConfiguration_* entries were removed when tls_config.h was wrapped
+# for discussion #21 — the symbols are now part of the binding snapshot.)
+KNOWN_OPTIONAL: dict[str, str] = {}
 
 
 def _iter_wrapper_files():
