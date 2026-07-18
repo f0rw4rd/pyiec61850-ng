@@ -73,6 +73,15 @@ class TestTLSBinding(unittest.TestCase):
         finally:
             self.iec61850.TLSConfiguration_destroy(cfg)
 
+    def test_time_validation_setter(self):
+        cfg = self.iec61850.TLSConfiguration_create()
+        try:
+            # Both directions must be callable (used by insecure mode).
+            self.iec61850.TLSConfiguration_setTimeValidation(cfg, False)
+            self.iec61850.TLSConfiguration_setTimeValidation(cfg, True)
+        finally:
+            self.iec61850.TLSConfiguration_destroy(cfg)
+
 
 class TestTLSWrapperWithRealCerts(unittest.TestCase):
     """mms.tls wrapper against real certificate files."""
@@ -122,6 +131,25 @@ class TestTLSWrapperWithRealCerts(unittest.TestCase):
         )
 
         cfg = create_tls_configuration(TLSConfig(ca_certs=[self._path("root_CA1.pem")]))
+        self.assertIsNotNone(cfg)
+        destroy_tls_configuration(cfg)
+
+    def test_pinning_config_roundtrip(self):
+        from pyiec61850.mms.tls import (
+            TLSConfig,
+            create_tls_configuration,
+            destroy_tls_configuration,
+        )
+
+        # Pinning a server cert with a client identity but no CA must build a
+        # native config successfully.
+        cfg = create_tls_configuration(
+            TLSConfig.pinning(
+                self._path("server_CA1_1.pem"),
+                own_cert=self._path("client_CA1_1.pem"),
+                own_key=self._path("client_CA1_1.key"),
+            )
+        )
         self.assertIsNotNone(cfg)
         destroy_tls_configuration(cfg)
 

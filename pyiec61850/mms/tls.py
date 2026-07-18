@@ -83,19 +83,46 @@ class TLSConfig:
 
     Wraps libiec61850 TLSConfiguration with certificate and key paths.
 
-    For server-authentication-only TLS, provide just ``ca_certs``. For mutual
-    TLS, additionally provide ``own_cert`` and ``own_key`` (they must be given
-    together).
+    A TLS handshake needs a *trust anchor* for the server certificate. There
+    are two ways to provide one:
+
+    - **CA trust** (the normal case): pass ``ca_certs``. The server
+      certificate is accepted if it chains to one of them.
+    - **Certificate pinning**: pass ``allowed_certs`` with
+      ``allow_only_known_certs=True`` and ``chain_validation=False``. The
+      server certificate is accepted only if it byte-matches a pinned
+      certificate — no CA required. This is how you connect to a self-signed
+      server; see :meth:`pinning`.
+
+    If you do not have the server's certificate and just want an encrypted
+    connection for testing, ``insecure=True`` disables all peer
+    authentication (see below). Note that stock libiec61850 has no such mode —
+    it is provided by a small patch this package applies to the bundled
+    library (``TLSConfiguration_setInsecure``). Without ``insecure``,
+    ``chain_validation=False`` alone does NOT accept an unknown certificate;
+    the peer must still chain to a CA or match a pinned certificate.
+
+    For mutual TLS, additionally provide ``own_cert`` and ``own_key`` (they
+    must be given together).
 
     Attributes:
         own_cert: Path to own certificate (PEM format)
         own_key: Path to own private key (PEM format)
         key_password: Password of the private key, or None if not protected
         ca_certs: List of paths to CA certificate files
-        allowed_certs: List of paths to explicitly allowed peer certificates
-            (used with allow_only_known_certs certificate pinning)
-        chain_validation: Whether to validate certificate chain
-        allow_only_known_certs: Only allow connections to known certificates
+        allowed_certs: List of paths to explicitly allowed (pinned) peer
+            certificates (used with allow_only_known_certs)
+        chain_validation: Whether to validate the certificate trust chain
+        allow_only_known_certs: Only accept peer certificates that match one
+            of allowed_certs (certificate pinning)
+        time_validation: Whether to check certificate validity times
+            (expired / not-yet-valid). Enabled by default; set False to
+            tolerate an expired but otherwise-trusted/pinned certificate.
+        insecure: Disable ALL peer certificate authentication — accept any
+            certificate the server presents. The connection is still
+            encrypted but offers NO protection against a man-in-the-middle.
+            For testing only; never use in production. Requires no CA or
+            pinned certificate.
         min_version: Minimum allowed TLS version (None = library default)
         max_version: Maximum allowed TLS version (None = library default)
     """
@@ -107,8 +134,44 @@ class TLSConfig:
     allowed_certs: List[str] = field(default_factory=list)
     chain_validation: bool = True
     allow_only_known_certs: bool = False
+    time_validation: bool = True
+    insecure: bool = False
     min_version: Optional[TLSVersion] = None
     max_version: Optional[TLSVersion] = None
+
+    @classmethod
+    def pinning(
+        cls,
+        server_cert: str,
+        *,
+        own_cert: str = "",
+        own_key: str = "",
+        key_password: Optional[str] = None,
+        allow_expired: bool = False,
+    ) -> "TLSConfig":
+        """Build a config that trusts exactly one pinned server certificate.
+
+        This is the closest libiec61850 offers to an "insecure"/testing mode
+        (e.g. against a self-signed server): it accepts the given server
+        certificate directly, with no CA, by matching it byte-for-byte. It
+        still requires you to have the server's certificate in advance —
+        there is no blind accept-any-certificate mode.
+
+        Args:
+            server_cert: Path to the server certificate to pin (PEM).
+            own_cert / own_key / key_password: Client identity for mutual TLS.
+            allow_expired: If True, also tolerate an expired/not-yet-valid
+                pinned certificate (sets time_validation=False).
+        """
+        return cls(
+            own_cert=own_cert,
+            own_key=own_key,
+            key_password=key_password,
+            allowed_certs=[server_cert],
+            allow_only_known_certs=True,
+            chain_validation=False,
+            time_validation=not allow_expired,
+        )
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -119,6 +182,8 @@ class TLSConfig:
             "allowed_certs": self.allowed_certs,
             "chain_validation": self.chain_validation,
             "allow_only_known_certs": self.allow_only_known_certs,
+            "time_validation": self.time_validation,
+            "insecure": self.insecure,
             "min_version": self.min_version,
             "max_version": self.max_version,
         }
@@ -142,10 +207,31 @@ def _apply_config(tls_config: Any, config: TLSConfig) -> None:
         if not iec61850.TLSConfiguration_addAllowedCertificateFromFile(tls_config, allowed_cert):
             raise TLSConfigError(f"failed to load allowed certificate: {allowed_cert}")
 
+    if config.insecure:
+        # Accept-any-certificate mode (pyiec61850-ng patch to libiec61850).
+        if not hasattr(iec61850, "TLSConfiguration_setInsecure"):
+            raise TLSConfigError(
+                "TLSConfiguration_setInsecure is missing from this build; "
+                "insecure=True is not supported by this wheel"
+            )
+        iec61850.TLSConfiguration_setInsecure(tls_config, True)
+
     iec61850.TLSConfiguration_setChainValidation(tls_config, config.chain_validation)
     iec61850.TLSConfiguration_setAllowOnlyKnownCertificates(
         tls_config, config.allow_only_known_certs
     )
+
+    # Time validation is the newest of the three toggles; guard for older
+    # mismatched wheels. Only the security-relevant "disable" request must
+    # hard-fail if it cannot be honoured — leaving it enabled (the default)
+    # on a binding that lacks the setter is safe.
+    if hasattr(iec61850, "TLSConfiguration_setTimeValidation"):
+        iec61850.TLSConfiguration_setTimeValidation(tls_config, config.time_validation)
+    elif not config.time_validation:
+        raise TLSConfigError(
+            "TLSConfiguration_setTimeValidation is missing from this build; "
+            "cannot disable certificate time validation"
+        )
 
     if config.min_version is not None:
         iec61850.TLSConfiguration_setMinTlsVersion(tls_config, int(config.min_version))
@@ -180,16 +266,36 @@ def create_tls_configuration(config: TLSConfig) -> Any:
     if config.own_key and not config.own_cert:
         raise TLSConfigError("own_cert is required when own_key is set")
 
-    # With chain validation on (the default) and no CA certificates, every
-    # handshake would fail with an opaque connection error; surface the
-    # misconfiguration at config time instead. chain_validation=False is the
-    # explicit opt-out for certificate pinning (allowed_certs) or
-    # encryption-only setups.
-    if config.chain_validation and not config.ca_certs:
-        raise TLSConfigError(
-            "ca_certs is required when chain_validation is enabled (the default); "
-            "pass chain_validation=False for certificate pinning via allowed_certs"
+    # insecure=True accepts any certificate, so it needs no trust anchor and
+    # bypasses the checks below.
+    if config.insecure:
+        logger.warning(
+            "TLSConfig(insecure=True): peer certificate authentication is "
+            "DISABLED — any certificate is accepted. The connection is "
+            "encrypted but NOT protected against man-in-the-middle attacks. "
+            "Do not use in production."
         )
+    else:
+        # A handshake needs a trust anchor for the server certificate: either
+        # a CA chain (ca_certs) or a pinned certificate (allowed_certs +
+        # allow_only_known_certs). Without one, every handshake fails at depth
+        # 0 with an opaque connection error, so reject it at config time.
+        #   - chain_validation=True always needs ca_certs (pinning alone does
+        #     not satisfy the chain check at the leaf).
+        #   - chain_validation=False needs either ca_certs or pinning.
+        pinning = config.allow_only_known_certs and bool(config.allowed_certs)
+        if config.chain_validation and not config.ca_certs:
+            raise TLSConfigError(
+                "ca_certs is required when chain_validation is enabled (the default); "
+                "for a self-signed / pinned server use TLSConfig.pinning(server_cert), "
+                "or insecure=True to accept any certificate"
+            )
+        if not config.chain_validation and not config.ca_certs and not pinning:
+            raise TLSConfigError(
+                "no trust anchor: provide ca_certs, a pinned server certificate via "
+                "TLSConfig.pinning(server_cert), or insecure=True to accept any "
+                "certificate"
+            )
 
     tls_config = None
     try:

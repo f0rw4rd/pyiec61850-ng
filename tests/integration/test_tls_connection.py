@@ -53,6 +53,57 @@ class TestTLSConnection(TLSServerCase):
         self.assertTrue(self.client.is_connected)
         self.assertIn(LD_NAME, self.client.get_logical_devices())
 
+    def test_pinning_connects_without_ca(self):
+        # TLSConfig.pinning trusts the server certificate directly, with NO CA
+        # — the closest thing to an "insecure"/self-signed mode that
+        # libiec61850 actually supports.
+        pinned = MMSClient(
+            self.host,
+            self.port,
+            tls=TLSConfig.pinning(
+                os.path.join(self.certs_dir, "server_CA1_1.pem"),
+                own_cert=os.path.join(self.certs_dir, "client_CA1_1.pem"),
+                own_key=os.path.join(self.certs_dir, "client_CA1_1.key"),
+            ),
+        )
+        pinned.connect()
+        self.addCleanup(pinned.disconnect)
+        self.assertTrue(pinned.is_connected)
+        self.assertIn(LD_NAME, pinned.get_logical_devices())
+
+    def test_insecure_connects_without_any_trust(self):
+        # insecure=True accepts the server cert with NO CA and NO pinning
+        # (backed by the TLSConfiguration_setInsecure patch).
+        insecure = MMSClient(
+            self.host,
+            self.port,
+            tls=TLSConfig(
+                own_cert=os.path.join(self.certs_dir, "client_CA1_1.pem"),
+                own_key=os.path.join(self.certs_dir, "client_CA1_1.key"),
+                insecure=True,
+            ),
+        )
+        insecure.connect()
+        self.addCleanup(insecure.disconnect)
+        self.assertTrue(insecure.is_connected)
+        self.assertIn(LD_NAME, insecure.get_logical_devices())
+
+    def test_wrong_pinned_cert_rejected(self):
+        # Pinning the CA cert (not the server leaf) must NOT be accepted —
+        # pinning is byte-exact, proving it is real authentication, not a
+        # blind bypass.
+        wrong = MMSClient(
+            self.host,
+            self.port,
+            tls=TLSConfig.pinning(
+                os.path.join(self.certs_dir, "root_CA1.pem"),
+                own_cert=os.path.join(self.certs_dir, "client_CA1_1.pem"),
+                own_key=os.path.join(self.certs_dir, "client_CA1_1.key"),
+            ),
+        )
+        with self.assertRaises(ConnectionFailedError):
+            wrong.connect(timeout=3000)
+
     # -- handshake failure modes (same fixture: they must raise cleanly, --
     # -- not hang or crash, and don't mutate server state)              --
 

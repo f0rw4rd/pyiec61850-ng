@@ -65,6 +65,13 @@ COPY patches/iec61850.i /build/libiec61850/pyiec61850/iec61850.i
 COPY patches/informationReportHandler.hpp /build/libiec61850/pyiec61850/eventHandlers/informationReportHandler.hpp
 COPY patches/svHandler.hpp /build/libiec61850/pyiec61850/eventHandlers/svHandler.hpp
 
+# Add the TLSConfiguration_setInsecure() escape hatch to the mbedTLS HAL
+# (accept-any-certificate testing mode; not exposed by upstream). git is
+# already present from the clone above.
+COPY patches/tls_insecure.patch /build/patches/tls_insecure.patch
+RUN cd /build/libiec61850 && git apply /build/patches/tls_insecure.patch && \
+    grep -q "TLSConfiguration_setInsecure" hal/inc/tls_config.h
+
 # Building an extension needs only the Python headers (Development.Module), not
 # an embeddable libpython. manylinux interpreters ship no shared libpython, so
 # upstream's `Development` (== Module + Embed) cannot be satisfied.

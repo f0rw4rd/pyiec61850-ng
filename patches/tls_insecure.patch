@@ -1,0 +1,69 @@
+diff --git a/hal/inc/tls_config.h b/hal/inc/tls_config.h
+index fd06f1d..f6f0d5c 100644
+--- a/hal/inc/tls_config.h
++++ b/hal/inc/tls_config.h
+@@ -169,6 +169,17 @@ TLSConfiguration_setSessionResumptionInterval(TLSConfiguration self, int interva
+ PAL_API void
+ TLSConfiguration_setChainValidation(TLSConfiguration self, bool value);
+ 
++/**
++ * \brief Disable ALL peer certificate authentication (INSECURE).
++ *
++ * Any certificate the peer presents is accepted with no chain, pinning, or
++ * time validation. The connection is still encrypted but offers NO
++ * protection against a man-in-the-middle. Testing use only.
++ * Added by pyiec61850-ng.
++ */
++PAL_API void
++TLSConfiguration_setInsecure(TLSConfiguration self, bool value);
++
+ /**
+  * \brief Enables or disables the verification of validity times for certificates and CRLs
+  *
+diff --git a/hal/tls/mbedtls3/tls_mbedtls.c b/hal/tls/mbedtls3/tls_mbedtls.c
+index ced463a..7cc77c5 100644
+--- a/hal/tls/mbedtls3/tls_mbedtls.c
++++ b/hal/tls/mbedtls3/tls_mbedtls.c
+@@ -71,6 +71,7 @@ struct sTLSConfiguration
+     bool chainValidation;
+     bool allowOnlyKnownCertificates;
+     bool timeValidation;
++    bool insecure; /* pyiec61850-ng: accept any peer cert */
+ 
+     /* TLS session renegotiation interval in milliseconds */
+     int renegotiationTimeInMs;
+@@ -140,6 +141,12 @@ verifyCertificate(void* parameter, mbedtls_x509_crt* crt, int certificate_depth,
+ {
+     TLSSocket self = (TLSSocket)parameter;
+ 
++    /* pyiec61850-ng: insecure mode accepts any peer certificate */
++    if (self->tlsConfig->insecure) {
++        *flags = 0;
++        return 0;
++    }
++
+     DEBUG_PRINT("TLS", "Verify cert: depth %i\n", certificate_depth);
+ 
+     DEBUG_PRINT("TLS", "   flags: %08x\n", *flags);
+@@ -398,6 +405,7 @@ TLSConfiguration_create()
+ 
+         /* default behaviour is to check for valid-from and expiration times */
+         self->timeValidation = true;
++        self->insecure = false; /* pyiec61850-ng */
+         self->setupComplete = false;
+ 
+         self->eventHandler = NULL;
+@@ -503,6 +511,13 @@ TLSConfiguration_setTimeValidation(TLSConfiguration self, bool value)
+     self->timeValidation = value;
+ }
+ 
++/* pyiec61850-ng */
++void
++TLSConfiguration_setInsecure(TLSConfiguration self, bool value)
++{
++    self->insecure = value;
++}
++
+ void
+ TLSConfiguration_setAllowOnlyKnownCertificates(TLSConfiguration self, bool value)
+ {

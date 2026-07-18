@@ -58,6 +58,10 @@ RUN cd /build/libiec61850 && \\
         IEC_FILE=\$(find . -name "iec61850.i") && \\
         echo "Applying patch to \$IEC_FILE" && \\
         patch -p1 \$IEC_FILE < /build/patches/iec61850.i.patch; \\
+    fi && \\
+    if [ -f /build/patches/tls_insecure.patch ]; then \\
+        echo "Applying TLS insecure patch" && \\
+        git apply /build/patches/tls_insecure.patch; \\
     fi
 
 # Build libiec61850 with Python bindings

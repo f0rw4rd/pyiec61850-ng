@@ -242,6 +242,27 @@ with MMSClient("192.168.1.100", tls=tls) as client:  # default TLS port 3782
     print(client.get_logical_devices())
 ```
 
+**Self-signed / test servers.** If you have the server's certificate, pin it
+(real authentication, no CA needed):
+
+```python
+tls = TLSConfig.pinning("server.pem")                 # trust exactly this cert
+tls = TLSConfig.pinning("server.pem", own_cert="client.pem", own_key="client.key")
+tls = TLSConfig.pinning("server.pem", allow_expired=True)   # tolerate expiry
+```
+
+If you don't have the certificate and just want an encrypted channel for
+testing, `insecure=True` accepts **any** certificate the server presents:
+
+```python
+tls = TLSConfig(insecure=True)                        # accept any cert
+```
+
+⚠️ `insecure=True` disables all peer authentication — the connection is
+encrypted but offers **no protection against a man-in-the-middle**. Never use
+it in production. (Stock libiec61850 has no such mode; this package adds it
+via a small `TLSConfiguration_setInsecure` patch to the bundled library.)
+
 The raw `TLSConfiguration_*` API (`TLSConfiguration_create`,
 `TLSConfiguration_setOwnCertificateFromFile`, …) is also exposed for
 low-level use, e.g. for `IedServer_createWithTlsSupport`.

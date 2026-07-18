@@ -183,6 +183,11 @@ jobs:
           # Copy custom eventHandler (SVHandler director for Sampled Values)
           cp patches/svHandler.hpp libiec61850/pyiec61850/eventHandlers/
           echo "Enhanced SWIG interface installed"
+          # Add the TLSConfiguration_setInsecure() accept-any-cert testing
+          # mode to the mbedTLS HAL (not exposed by upstream).
+          cd libiec61850 && git apply ../patches/tls_insecure.patch
+          grep -q "TLSConfiguration_setInsecure" hal/inc/tls_config.h
+          echo "TLS insecure patch applied"
 
       - name: Download Npcap SDK
         run: |

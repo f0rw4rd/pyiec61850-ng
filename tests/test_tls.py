@@ -91,6 +91,40 @@ class TestTLSConfig(unittest.TestCase):
         cfg1.ca_certs.append("test.pem")
         self.assertEqual(len(cfg2.ca_certs), 0)
 
+    def test_time_validation_default_on(self):
+        from pyiec61850.mms.tls import TLSConfig
+
+        cfg = TLSConfig()
+        self.assertTrue(cfg.time_validation)
+
+    def test_to_dict_includes_new_fields(self):
+        from pyiec61850.mms.tls import TLSConfig
+
+        d = TLSConfig().to_dict()
+        self.assertIn("time_validation", d)
+        self.assertIn("insecure", d)
+
+    def test_insecure_default_off(self):
+        from pyiec61850.mms.tls import TLSConfig
+
+        self.assertFalse(TLSConfig().insecure)
+
+    def test_pinning_constructor(self):
+        from pyiec61850.mms.tls import TLSConfig
+
+        cfg = TLSConfig.pinning("server.pem", own_cert="c.pem", own_key="k.pem")
+        self.assertEqual(cfg.allowed_certs, ["server.pem"])
+        self.assertTrue(cfg.allow_only_known_certs)
+        self.assertFalse(cfg.chain_validation)
+        self.assertTrue(cfg.time_validation)
+        self.assertEqual(cfg.own_cert, "c.pem")
+
+    def test_pinning_allow_expired(self):
+        from pyiec61850.mms.tls import TLSConfig
+
+        cfg = TLSConfig.pinning("server.pem", allow_expired=True)
+        self.assertFalse(cfg.time_validation)
+
 
 class TestCreateTLSConfiguration(unittest.TestCase):
     """Test create_tls_configuration function."""
@@ -391,7 +425,7 @@ class TestCreateTLSConfigurationBehavior(unittest.TestCase):
                 own_cert="cert.pem",
                 own_key="key.pem",
                 key_password="secret",
-                chain_validation=False,
+                ca_certs=["ca.pem"],
             )
         )
         binding.TLSConfiguration_setOwnKeyFromFile.assert_called_once_with(
@@ -419,7 +453,13 @@ class TestCreateTLSConfigurationBehavior(unittest.TestCase):
         binding.TLSConfiguration_addAllowedCertificateFromFile.return_value = False
 
         with self.assertRaises(TLSConfigError):
-            self._create(TLSConfig(allowed_certs=["bad.pem"], chain_validation=False))
+            self._create(
+                TLSConfig(
+                    allowed_certs=["bad.pem"],
+                    allow_only_known_certs=True,
+                    chain_validation=False,
+                )
+            )
         binding.TLSConfiguration_destroy.assert_called_once()
 
     def test_min_max_versions_applied(self):
@@ -428,9 +468,9 @@ class TestCreateTLSConfigurationBehavior(unittest.TestCase):
         binding = install_binding(self, modules=_TLS_MODULE)
         result = self._create(
             TLSConfig(
+                ca_certs=["ca.pem"],
                 min_version=TLSVersion.TLS_1_2,
                 max_version=TLSVersion.TLS_1_3,
-                chain_validation=False,
             )
         )
         binding.TLSConfiguration_setMinTlsVersion.assert_called_once_with(result, 6)
@@ -440,11 +480,11 @@ class TestCreateTLSConfigurationBehavior(unittest.TestCase):
         from pyiec61850.mms.tls import TLSConfig
 
         binding = install_binding(self, modules=_TLS_MODULE)
-        self._create(TLSConfig(chain_validation=False))
+        self._create(TLSConfig(ca_certs=["ca.pem"]))
         binding.TLSConfiguration_setMinTlsVersion.assert_not_called()
         binding.TLSConfiguration_setMaxTlsVersion.assert_not_called()
 
-    def test_empty_config_with_chain_validation_raises(self):
+    def test_chain_validation_without_ca_raises(self):
         from pyiec61850.mms.tls import TLSConfig, TLSConfigError
 
         binding = install_binding(self, modules=_TLS_MODULE)
@@ -461,14 +501,72 @@ class TestCreateTLSConfigurationBehavior(unittest.TestCase):
         with self.assertRaises(TLSConfigError):
             self._create(TLSConfig(own_cert="cert.pem", own_key="key.pem"))
 
-    def test_empty_config_without_chain_validation_allowed(self):
+    def test_no_trust_anchor_raises(self):
+        from pyiec61850.mms.tls import TLSConfig, TLSConfigError
+
+        binding = install_binding(self, modules=_TLS_MODULE)
+        # chain_validation=False with neither CA nor pinning is unusable —
+        # there is no accept-any-cert mode.
+        with self.assertRaises(TLSConfigError):
+            self._create(TLSConfig(chain_validation=False))
+        binding.TLSConfiguration_create.assert_not_called()
+
+    def test_pinning_without_ca_allowed(self):
         from pyiec61850.mms.tls import TLSConfig
 
         binding = install_binding(self, modules=_TLS_MODULE)
-        # Explicit chain_validation=False (pinning / encryption-only) is the
-        # opt-out and needs no CA.
-        result = self._create(TLSConfig(chain_validation=False))
+        # Pinning is a valid trust anchor with no CA.
+        result = self._create(TLSConfig.pinning("server.pem"))
         self.assertEqual(result, binding.TLSConfiguration_create.return_value)
+        binding.TLSConfiguration_addAllowedCertificateFromFile.assert_called_once_with(
+            result, "server.pem"
+        )
+
+    def test_insecure_accepts_no_anchor(self):
+        from pyiec61850.mms.tls import TLSConfig
+
+        binding = install_binding(self, modules=_TLS_MODULE)
+        # insecure=True needs no CA / pinning and calls setInsecure(True).
+        result = self._create(TLSConfig(insecure=True))
+        self.assertEqual(result, binding.TLSConfiguration_create.return_value)
+        binding.TLSConfiguration_setInsecure.assert_called_once_with(result, True)
+
+    def test_insecure_missing_setter_raises(self):
+        from pyiec61850.mms.tls import TLSConfig, TLSConfigError
+
+        binding = install_binding(self, modules=_TLS_MODULE)
+        del binding.TLSConfiguration_setInsecure
+        with self.assertRaises(TLSConfigError):
+            self._create(TLSConfig(insecure=True))
+
+    def test_secure_config_does_not_call_setinsecure(self):
+        from pyiec61850.mms.tls import TLSConfig
+
+        binding = install_binding(self, modules=_TLS_MODULE)
+        self._create(TLSConfig(ca_certs=["ca.pem"]))
+        binding.TLSConfiguration_setInsecure.assert_not_called()
+
+    def test_time_validation_applied(self):
+        from pyiec61850.mms.tls import TLSConfig
+
+        binding = install_binding(self, modules=_TLS_MODULE)
+        result = self._create(TLSConfig(ca_certs=["ca.pem"], time_validation=False))
+        binding.TLSConfiguration_setTimeValidation.assert_called_once_with(result, False)
+
+    def test_time_validation_on_by_default(self):
+        from pyiec61850.mms.tls import TLSConfig
+
+        binding = install_binding(self, modules=_TLS_MODULE)
+        result = self._create(TLSConfig(ca_certs=["ca.pem"]))
+        binding.TLSConfiguration_setTimeValidation.assert_called_once_with(result, True)
+
+    def test_disable_time_validation_missing_setter_raises(self):
+        from pyiec61850.mms.tls import TLSConfig, TLSConfigError
+
+        binding = install_binding(self, modules=_TLS_MODULE)
+        del binding.TLSConfiguration_setTimeValidation
+        with self.assertRaises(TLSConfigError):
+            self._create(TLSConfig(ca_certs=["ca.pem"], time_validation=False))
 
     def test_no_destroy_on_success(self):
         from pyiec61850.mms.tls import TLSConfig
