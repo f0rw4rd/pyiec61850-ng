@@ -57,6 +57,7 @@ from .exceptions import (
 )
 from .tls import (
     TLSConfig,
+    TLSError,
     create_tls_configuration,
     create_tls_connection,
     destroy_tls_configuration,
@@ -307,9 +308,12 @@ class MMSClient:
             logger.info(f"Connected to MMS server at {host}:{port}")
             return True
 
-        except ConnectionFailedError:
+        except (ConnectionFailedError, TLSError):
             # Single cleanup site for every failure path in the try block
-            # (connect error, missing MmsConnection, ...). Idempotent.
+            # (connect error, missing MmsConnection, TLS config error, ...).
+            # TLSConfigError is a TLSError, so certificate/config mistakes keep
+            # their own type instead of being masked as ConnectionFailedError.
+            # Idempotent.
             self._cleanup()
             raise
         except Exception as e:
@@ -662,8 +666,6 @@ class MMSClient:
                 raise ReadError(f"No variable specification returned for {reference}")
             return converted
 
-        except NotConnectedError:
-            raise
         except ReadError:
             raise
         except Exception as e:
