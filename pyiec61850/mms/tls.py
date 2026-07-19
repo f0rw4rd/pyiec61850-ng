@@ -37,6 +37,7 @@ from .exceptions import (
     LibraryNotFoundError,
     MMSError,
 )
+from .types import _c  # binding-constant lookup with fallback (shared with enums)
 
 logger = logging.getLogger(__name__)
 
@@ -56,13 +57,6 @@ class TLSConfigError(TLSError):
         if reason:
             message += f": {reason}"
         super().__init__(message)
-
-
-def _c(name: str, fallback: int) -> int:
-    """Get constant from SWIG bindings with hardcoded fallback (as in types.py)."""
-    if _HAS_IEC61850:
-        return getattr(iec61850, name, fallback)
-    return fallback
 
 
 class TLSVersion(IntEnum):
@@ -234,8 +228,12 @@ def _apply_config(tls_config: Any, config: TLSConfig) -> None:
         )
 
     if config.min_version is not None:
+        if not hasattr(iec61850, "TLSConfiguration_setMinTlsVersion"):
+            raise TLSConfigError("TLS min_version pinning is not supported by this wheel")
         iec61850.TLSConfiguration_setMinTlsVersion(tls_config, int(config.min_version))
     if config.max_version is not None:
+        if not hasattr(iec61850, "TLSConfiguration_setMaxTlsVersion"):
+            raise TLSConfigError("TLS max_version pinning is not supported by this wheel")
         iec61850.TLSConfiguration_setMaxTlsVersion(tls_config, int(config.max_version))
 
 

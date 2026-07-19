@@ -354,13 +354,12 @@ DataObject* toDataObject(ModelNode * MN)
     }
 }
 
-/* Model-node / structure-element names: child lookups in mms_type_spec.h
- * (strcmp on NULL segfaults) and the dynamic-model *_create functions. */
-%typemap(check) const char* name {
-    if (!$1 || strlen($1) == 0) {
-        SWIG_exception_fail(SWIG_ValueError, "name must not be empty or NULL");
-    }
-}
+/* NOTE: MmsVariableSpecification_getChildSpecificationByName takes a
+ * `const char* name` (strcmp on NULL segfaults) that also needs this guard,
+ * but `name` is a very common parameter (every iec61850_dynamic_model.h
+ * *_create function uses it), so the typemap is scoped to the
+ * mms_type_spec.h include below via %clear rather than declared globally
+ * here. */
 
 /* Child lookup paths in mms_type_spec.h. */
 %typemap(check) const char* childId {
@@ -597,11 +596,21 @@ DataObject* toDataObject(ModelNode * MN)
     PyTuple_SetItem($result, 1, index_obj);
 }
 
+/* NULL/empty guard for getChildSpecificationByName's `name`, scoped to this
+ * header only (see note in the string-checks section). */
+%typemap(check) const char* name {
+    if (!$1 || strlen($1) == 0) {
+        SWIG_exception_fail(SWIG_ValueError, "name must not be empty or NULL");
+    }
+}
+
 %include "mms_type_spec.h"
 
-/* Scope the (spec, index) tuple-return typemap to mms_type_spec.h only, so a
- * future header with an `int* index` parameter keeps normal semantics. */
+/* Scope the (spec, index) and `name` typemaps to mms_type_spec.h only, so
+ * later headers (e.g. iec61850_dynamic_model.h's *_create functions, which
+ * also take `const char* name`) keep normal semantics. */
 %clear int* index;
+%clear const char* name;
 %include "iec61850_model.h"
 %include "iec61850_server.h"
 %include "iec61850_dynamic_model.h"

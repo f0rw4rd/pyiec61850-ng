@@ -576,5 +576,21 @@ class TestCreateTLSConfigurationBehavior(unittest.TestCase):
         binding.TLSConfiguration_destroy.assert_not_called()
 
 
+class TestConnectSurfacesTLSErrors(unittest.TestCase):
+    """MMSClient.connect() must surface TLS config errors with their own type,
+    not mask them as ConnectionFailedError (review finding)."""
+
+    def test_connect_reraises_tls_config_error(self):
+        from pyiec61850.mms import MMSClient
+        from pyiec61850.mms.tls import TLSConfig, TLSConfigError
+
+        install_binding(self, modules=["pyiec61850.mms.client", "pyiec61850.mms.tls"])
+        # TLSConfig() has no trust anchor -> create_tls_configuration raises
+        # TLSConfigError; connect() must let it through, not rewrap it.
+        client = MMSClient("host", tls=TLSConfig())
+        with self.assertRaises(TLSConfigError):
+            client.connect()
+
+
 if __name__ == "__main__":
     unittest.main()
