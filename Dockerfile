@@ -1,8 +1,12 @@
 # Build manylinux wheels for pyiec61850-ng.
 #
 # One wheel per CPython version (cp39..cp314), each repaired with auditwheel so
-# it carries an honest `cpXY-cpXY-manylinux_2_28_x86_64` tag, a clean $ORIGIN
+# it carries an honest `cpXY-cpXY-manylinux_2_28_<arch>` tag, a clean $ORIGIN
 # RPATH, and the bundled libiec61850.so relocated into pyiec61850.libs/.
+#
+# Arch-agnostic: build under quay.io/pypa/manylinux_2_28_x86_64 or
+# manylinux_2_28_aarch64 (native ARM runner or qemu/binfmt emulation); the
+# auditwheel platform tag follows `uname -m`.
 #
 # Previously this produced a single `py3-none-linux_x86_64` wheel (later renamed
 # to manylinux1 in CI) whose _pyiec61850.so was a CPython-3.12-specific binary
@@ -118,7 +122,7 @@ RUN set -eux; \
         # auditwheel bundles libiec61850.so into pyiec61850.libs/, rewrites RPATH
         # to $ORIGIN, strips the /build RUNPATH, and applies the manylinux tag.
         LD_LIBRARY_PATH="${bdir}/src" auditwheel repair \
-            --plat manylinux_2_28_x86_64 \
+            --plat "manylinux_2_28_$(uname -m)" \
             -w /wheels \
             "${stage}/dist/"*.whl; \
         \

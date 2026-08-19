@@ -26,10 +26,19 @@ env:
 
 jobs:
   build-wheel:
-    name: Build universal wheel
-    runs-on: ubuntu-latest
+    name: Build manylinux wheels (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+          # Native ARM64 runner (free for public repos) — no qemu emulation.
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
 
     steps:
       - name: Checkout code
@@ -75,19 +84,25 @@ jobs:
       - name: Upload wheel artifact
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f  # v6.0.0
         with:
-          name: wheel-universal
+          name: wheel-linux-${{ matrix.arch }}
           path: ./dist/*.whl
 
   test-wheel:
-    name: Test wheel (Python ${{ matrix.python-version }})
+    name: Test wheel (${{ matrix.arch }}, Python ${{ matrix.python-version }})
     needs: [build-wheel]
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
     strategy:
       fail-fast: false
       matrix:
         python-version: ["3.9", "3.10", "3.11", "3.12", "3.13", "3.14"]
+        arch: [x86_64, aarch64]
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
 
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
@@ -100,7 +115,7 @@ jobs:
       - name: Download wheel
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131  # v7.0.0
         with:
-          name: wheel-universal
+          name: wheel-linux-${{ matrix.arch }}
           path: ./dist
 
       - name: Audit wheel tags/ABI/RPATH
@@ -611,7 +626,8 @@ jobs:
           Python bindings for [libiec61850](https://github.com/mz-automation/libiec61850) ${LIBIEC61850_VERSION}.
 
           ### Supported Platforms
-          - Linux x86_64 (single universal wheel, Python 3.9-3.14)
+          - Linux x86_64 (manylinux_2_28, per-version wheels, Python 3.9-3.14)
+          - Linux aarch64 (manylinux_2_28, per-version wheels, Python 3.9-3.14)
           - Windows x86_64 (per-version wheels, Python 3.9-3.14)
 
           ### Installation
