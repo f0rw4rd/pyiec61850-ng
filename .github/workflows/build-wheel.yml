@@ -207,13 +207,38 @@ jobs:
           grep -q "TLSConfiguration_setInsecure" hal/inc/tls_config.h
           echo "TLS insecure patch applied"
 
-      - name: Download Npcap SDK
-        run: |
-          # npcap.com is flaky from GitHub runners; retry the download.
-          Invoke-WebRequest -Uri "https://npcap.com/dist/npcap-sdk-1.16.zip" -OutFile npcap-sdk.zip `
-            -MaximumRetryCount 5 -RetryIntervalSec 30
+      - name: Cache Npcap SDK
+        id: npcap-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        with:
+          path: npcap-sdk.zip
+          key: npcap-sdk-1.16-${{ env.NPCAP_SDK_SHA256 }}
 
-          # Verify integrity
+      - name: Download Npcap SDK
+        if: steps.npcap-cache.outputs.cache-hit != 'true'
+        run: |
+          # npcap.com rate-limits concurrent runner downloads (transport-level
+          # connection resets, which -MaximumRetryCount does not retry). Loop
+          # with backoff + jitter so the matrix jobs desynchronize.
+          $ok = $false
+          for ($i = 1; $i -le 8; $i++) {
+            try {
+              Invoke-WebRequest -Uri "https://npcap.com/dist/npcap-sdk-1.16.zip" -OutFile npcap-sdk.zip
+              $ok = $true
+              break
+            } catch {
+              Write-Host "Attempt ${i} failed: $($_.Exception.Message)"
+              Start-Sleep -Seconds ((15 * $i) + (Get-Random -Maximum 20))
+            }
+          }
+          if (-not $ok) {
+            Write-Error "Npcap SDK download failed after 8 attempts"
+            exit 1
+          }
+
+      - name: Install Npcap SDK
+        run: |
+          # Verify integrity (covers both fresh downloads and cached copies)
           $hash = (Get-FileHash -Path npcap-sdk.zip -Algorithm SHA256).Hash.ToLower()
           if ($hash -ne "${{ env.NPCAP_SDK_SHA256 }}") {
             Write-Error "Npcap SDK SHA256 mismatch! Expected ${{ env.NPCAP_SDK_SHA256 }}, got $hash"
