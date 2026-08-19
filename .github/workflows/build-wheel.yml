@@ -62,8 +62,11 @@ jobs:
 
       - name: Build manylinux wheels (one per CPython) in Docker
         run: |
+          # MANYLINUX_IMAGE must match the runner arch — the manylinux images
+          # are separate per-arch repos, not multi-arch manifests.
           docker build \
             -f Dockerfile \
+            --build-arg MANYLINUX_IMAGE=quay.io/pypa/manylinux_2_28_${{ matrix.arch }} \
             --build-arg LIBIEC61850_VERSION=${{ steps.get_version.outputs.libiec61850_version }} \
             --build-arg LIBIEC61850_PINNED_SHA=${{ env.LIBIEC61850_PINNED_SHA }} \
             --build-arg MBEDTLS_SHA256=${{ env.MBEDTLS_SHA256 }} \
@@ -206,7 +209,9 @@ jobs:
 
       - name: Download Npcap SDK
         run: |
-          Invoke-WebRequest -Uri "https://npcap.com/dist/npcap-sdk-1.16.zip" -OutFile npcap-sdk.zip
+          # npcap.com is flaky from GitHub runners; retry the download.
+          Invoke-WebRequest -Uri "https://npcap.com/dist/npcap-sdk-1.16.zip" -OutFile npcap-sdk.zip `
+            -MaximumRetryCount 5 -RetryIntervalSec 30
 
           # Verify integrity
           $hash = (Get-FileHash -Path npcap-sdk.zip -Algorithm SHA256).Hash.ToLower()
