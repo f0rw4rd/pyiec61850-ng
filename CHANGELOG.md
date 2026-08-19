@@ -3,7 +3,7 @@
 All notable changes to this project are documented here. Versioning follows
 `LIBIEC61850_VERSION.REVISION` (see `version.py`).
 
-## Unreleased
+## 1.6.1.10
 
 ### Added
 - **Linux aarch64 wheels** (discussion #22). The Docker wheel build is now
@@ -12,6 +12,21 @@ All notable changes to this project are documented here. Versioning follows
   `cpXY-cpXY-manylinux_2_28_aarch64` wheels. CI builds and tests Linux wheels
   on native `ubuntu-24.04-arm` runners alongside x86_64 (cp39–cp314);
   `check_wheel.py`'s bare-`linux_<arch>` tag guard covers any architecture.
+
+### Fixed — MMS/TLS (follow-ups from the 1.6.1.9 TLS review)
+- The `const char* name` NULL/empty typemap was bound globally, so every
+  dynamic-model `*_create` function (`IedModel_create`, `DataObject_create`, …)
+  rejected empty node names. It is now scoped to `mms_type_spec.h`;
+  `getChildSpecificationByName` keeps its NULL guard.
+- `connect()` lets `TLSError`/`TLSConfigError` propagate instead of rewrapping
+  them as `ConnectionFailedError`, so a certificate/config mistake is
+  distinguishable from a network failure.
+- `set_min_tls_version`/`set_max_tls_version` are hasattr-guarded with a clear
+  "not supported by this wheel" message.
+
+### CI
+- Npcap SDK download is cached and retried with backoff (npcap.com
+  rate-limits concurrent runner downloads).
 
 ## 1.6.1.7
 
