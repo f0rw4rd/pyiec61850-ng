@@ -47,8 +47,8 @@ def check_wheel(path: Path) -> list[str]:
     # 1. Filename tag: must be cpXY-cpXY-manylinux_*, never py3/none/linux/manylinux1.
     if "-py3-none-" in name or "-none-" in name:
         errors.append(f"abi tag is generic (py3/none): {name}")
-    if "linux_x86_64.whl" in name and "manylinux" not in name:
-        errors.append(f"platform tag is bare linux_x86_64 (not manylinux): {name}")
+    if re.search(r"-linux_\w+\.whl$", name) and "manylinux" not in name:
+        errors.append(f"platform tag is bare linux_<arch> (not manylinux): {name}")
     if "manylinux1_" in name:
         errors.append(f"platform tag is dishonest manylinux1 (glibc 2.5): {name}")
     if "manylinux" not in name:

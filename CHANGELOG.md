@@ -3,6 +3,16 @@
 All notable changes to this project are documented here. Versioning follows
 `LIBIEC61850_VERSION.REVISION` (see `version.py`).
 
+## Unreleased
+
+### Added
+- **Linux aarch64 wheels** (discussion #22). The Docker wheel build is now
+  arch-agnostic: the auditwheel platform tag follows `uname -m`, so building
+  under `quay.io/pypa/manylinux_2_28_aarch64` produces honestly tagged
+  `cpXY-cpXY-manylinux_2_28_aarch64` wheels. CI builds and tests Linux wheels
+  on native `ubuntu-24.04-arm` runners alongside x86_64 (cp39–cp314);
+  `check_wheel.py`'s bare-`linux_<arch>` tag guard covers any architecture.
+
 ## 1.6.1.7
 
 ### Fixed — TASE.2 (found by running the examples against a live server)
