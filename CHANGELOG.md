@@ -3,6 +3,62 @@
 All notable changes to this project are documented here. Versioning follows
 `LIBIEC61850_VERSION.REVISION` (see `version.py`).
 
+## 1.6.2.1
+
+### Changed
+- **Upgraded bundled libiec61850 from v1.6.1 to v1.6.2** (upstream security
+  release, 2026-07-23). Upstream fixes multiple parser vulnerabilities
+  (GHSA-2mcv-r97v-47h5, GHSA-jwf2-xfgw-mqc2, GHSA-jgvw-86xw-hxc2,
+  GHSA-v49h-g2wp-wvph, GHSA-f7xm-q62q-22cx, GHSA-7qg8-hm25-rv5v,
+  GHSA-7v2x-39mw-2979): NULL derefs and OOB reads/writes in the MMS
+  client/server, ACSE/COTP/ISO parsing, SV subscriber, plus a server-side
+  use-after-free, double free in ObtainFile, and an infinite loop on
+  malformed AARE PDUs. New upstream APIs are exposed through the bindings,
+  including runtime TLS reconfiguration (`IedServer_setTLSConfiguration`,
+  `IedConnection_setTLSConfiguration`), `IedServer_setRequestTimeout`,
+  `IedServer_startGoosePublishing`/`stopGoosePublishing`, and
+  `TLSConfiguration_claimOwnership`/`setRenegotiationTimeout`/
+  `setMinimumKeyLength`/`setMaxCertificateSize`.
+- Upstream removed `IsoConnectionParameters_setTlsConfiguration`
+  (TLS configuration is no longer stored in IsoConnectionParameters); the
+  symbol is gone from the bindings. Use the `tls=` argument of `MMSClient`
+  or `IedConnection_createWithTlsSupport` as before.
+- `patches/tls_insecure.patch` rebased onto the reworked v1.6.2 mbedTLS
+  layer (`TLSConfig(insecure=True)` behaves as before; the insecure path now
+  also clears the cached per-connection certificate verification flags).
+
+### Fixed
+- **v1.6.2 ships a GOOSE reception regression** (caught by our GOOSE
+  round-trip integration test): an off-by-one in the receiver's frame-length
+  check rejects every GOOSE frame whose size is exactly
+  `headerLength + length` — i.e. all unpadded frames, which breaks all GOOSE
+  reception on loopback and any frame >= 60 bytes on real interfaces.
+  Upstream fixed it the day after tagging (#603, commit 6e7a603c) but has not
+  released it; `patches/goose_receiver_fixes.patch` backports that fix plus
+  the follow-up OOB-read regression fix in parseGoosePayload
+  (LIB61850-440, commit fefa7082). The patch is dropped when the next
+  upstream release lands.
+
+### Added
+- **Server-side connection tracking** (discussion #23). libiec61850 only
+  exposes the *number* of open server connections; the connection list is
+  private, and its connection-indication callback is unusable from Python for
+  same-process client+server setups (the client's blocking connect holds the
+  GIL, so the association is rejected). The wrapper now mirrors the connection
+  list in a GIL-free C registry (`IedServer_connectionTracking*` bindings,
+  public API only: indication handler + peer/local address getters, strings
+  copied at connect time) that Python polls:
+  - `IedServer.enable_connection_tracking(max_events=256)` — call before
+    `start()`; occupies the server's single connection-indication handler slot.
+  - `IedServer.get_connections()` → `ConnectionInfo` (peer/local address,
+    connect time, live `duration`).
+  - `IedServer.poll_connection_events()` → `ConnectionEvent`
+    (CONNECTED/DISCONNECTED, timestamp, peer). libiec61850 provides no
+    disconnect *reason*, only the fact and time.
+  - `examples/18_server_connection_monitoring.py` shows a poll loop; an
+    in-process loopback integration test covers the exact same-process
+    scenario from the discussion.
+
 ## 1.6.1.10
 
 ### Added

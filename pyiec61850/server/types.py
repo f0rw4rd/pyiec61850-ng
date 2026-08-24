@@ -6,6 +6,8 @@ Data classes for server configuration and runtime data.
 """
 
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from enum import Enum
 from typing import Any, Dict, Optional
 
 
@@ -45,6 +47,62 @@ class ClientConnection:
             "client_id": self.client_id,
             "peer_address": self.peer_address,
             "authenticated": self.authenticated,
+        }
+
+
+class ConnectionEventKind(Enum):
+    """Kind of a tracked client connection event."""
+
+    CONNECTED = "connected"
+    DISCONNECTED = "disconnected"
+
+
+@dataclass
+class ConnectionInfo:
+    """A currently-open client connection (connection tracking).
+
+    Note: libiec61850 does not expose a disconnect *reason*; only the
+    fact and time of connect/disconnect are available.
+    """
+
+    conn_id: int = 0
+    peer_address: str = ""
+    local_address: str = ""
+    connected_at: Optional[datetime] = None
+
+    @property
+    def duration(self) -> Optional[timedelta]:
+        """Time since the client connected (live, computed per call)."""
+        if self.connected_at is None:
+            return None
+        return datetime.now(timezone.utc) - self.connected_at
+
+    def to_dict(self) -> Dict[str, Any]:
+        duration = self.duration
+        return {
+            "conn_id": self.conn_id,
+            "peer_address": self.peer_address,
+            "local_address": self.local_address,
+            "connected_at": self.connected_at.isoformat() if self.connected_at else None,
+            "duration_seconds": duration.total_seconds() if duration is not None else None,
+        }
+
+
+@dataclass
+class ConnectionEvent:
+    """A connect/disconnect event from the connection-tracking event queue."""
+
+    conn_id: int = 0
+    kind: ConnectionEventKind = ConnectionEventKind.CONNECTED
+    timestamp: Optional[datetime] = None
+    peer_address: str = ""
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "conn_id": self.conn_id,
+            "kind": self.kind.value,
+            "timestamp": self.timestamp.isoformat() if self.timestamp else None,
+            "peer_address": self.peer_address,
         }
 
 

@@ -1,0 +1,47 @@
+Backport of two upstream GOOSE receiver fixes that landed right after the
+v1.6.2 tag and are not in any tagged release yet. Drop this patch when
+upgrading to the next upstream release that contains them.
+
+- 6e7a603c: fixed off-by-one bug in GOOSE receiver length check (#603).
+  v1.6.2 rejects any GOOSE frame whose size is exactly
+  headerLength + length (i.e. every unpadded frame), which breaks all
+  GOOSE reception on loopback and for frames >= 60 bytes on real NICs.
+- fefa7082: GOOSE subscriber: fixed potential OOB read in
+  parseGoosePayload (regression) (LIB61850-440).
+
+diff --git a/src/goose/goose_receiver.c b/src/goose/goose_receiver.c
+index 5155a44..cc46f62 100644
+--- a/src/goose/goose_receiver.c
++++ b/src/goose/goose_receiver.c
+@@ -836,6 +836,13 @@ parseGoosePayload(GooseReceiver self, uint8_t* buffer, int apduLength)
+ 
+     uint32_t numberOfDatSetEntries = 0;
+ 
++    if (apduLength < 1)
++    {
++        if (DEBUG_GOOSE_SUBSCRIBER)
++            printf("GOOSE_SUBSCRIBER: Malformed message: no payload!\n");
++        return 0;
++    }
++
+     if (buffer[bufPos++] == 0x61)
+     {
+         int gooseLength;
+@@ -1172,7 +1179,7 @@ parseGooseMessage(GooseReceiver self, uint8_t* buffer, int numbytes)
+         return;
+     }
+ 
+-    if (numbytes <= length + headerLength)
++    if (numbytes < length + headerLength)
+     {
+         if (DEBUG_GOOSE_SUBSCRIBER)
+             printf("GOOSE_SUBSCRIBER: Invalid PDU size\n");
+@@ -1199,7 +1206,7 @@ parseGooseMessage(GooseReceiver self, uint8_t* buffer, int numbytes)
+         if (subscriber->isObserver)
+         {
+             subscriber->appId = appId;
+-            memcpy(subscriber->srcMac, srcMac,6);
++            memcpy(subscriber->srcMac, srcMac, 6);
+             memcpy(subscriber->dstMac, dstMac, 6);
+             subscriberFound = true;
+             subscriber->vlanSet = vlanSet;

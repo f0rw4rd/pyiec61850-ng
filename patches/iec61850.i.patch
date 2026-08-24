@@ -1,4 +1,4 @@
---- iec61850.i.orig	(upstream v1.6.1)
+--- iec61850.i.orig	(upstream v1.6.2)
 +++ iec61850.i	(pyiec61850-ng)
 @@ -6,10 +6,24 @@
  %ignore LogicalNode_hasUnbufferedReports(LogicalNode* node);
@@ -608,7 +608,7 @@
  %include "iec61850_model.h"
  %include "iec61850_server.h"
  %include "iec61850_dynamic_model.h"
-@@ -55,6 +624,12 @@
+@@ -55,11 +624,321 @@
  
  ModelNode* toModelNode(LogicalNode *);
  ModelNode* toModelNode(DataObject *);
@@ -621,7 +621,316 @@
  DataAttribute* toDataAttribute(DataObject *);
  DataAttribute* toDataAttribute(ModelNode *);
  DataObject* toDataObject(ModelNode *);
-@@ -87,9 +662,47 @@
+ char* toCharP(void *);
+ 
++/* ================================================================
++ * Server-side connection tracking (discussion #23)
++ *
++ * libiec61850 only exposes the number of open server connections
++ * (IedServer_getNumberOfOpenConnections); the connection list itself is
++ * private. This registry uses the public connection-indication handler to
++ * mirror that list on the wrapper side so Python can poll it.
++ *
++ * The handler is pure C and never touches the GIL, so it works even when a
++ * client's blocking IedConnection_connect runs in the same process (a Python
++ * callback would deadlock there and the association would be rejected).
++ *
++ * Peer/local address strings are copied at connect time; the ClientConnection
++ * pointer is kept only as an opaque match key for the disconnect callback and
++ * is never dereferenced outside the handler, so no claimOwnership/release
++ * lifetime management is needed.
++ *
++ * Lifecycle contract (enforced, not just documented): enable/disable are
++ * refused while the server is running. The global registry list is only
++ * mutated from Python with the GIL held and the server stopped; the handler
++ * reaches its registry via the handler parameter, never via the list.
++ * ================================================================ */
++%{
++#include <hal_thread.h>
++#include <hal_time.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++typedef struct sConnTrackEntry {
++    uint32_t connId;
++    uint64_t connectedAtMs;
++    char* peer;
++    char* local;
++    void* key;                /* ClientConnection pointer, opaque match key only */
++    struct sConnTrackEntry* next;
++} ConnTrackEntry;
++
++typedef struct {
++    uint32_t connId;
++    int connected;            /* 1 = connect, 0 = disconnect */
++    uint64_t timeMs;
++    char* peer;
++} ConnTrackEvent;
++
++typedef struct sConnTrackRegistry {
++    IedServer server;
++    Semaphore lock;
++    ConnTrackEntry* entries;  /* open connections, newest first */
++    ConnTrackEvent* events;   /* ring buffer, drop-oldest */
++    int maxEvents;
++    int evHead;               /* index of oldest event */
++    int evCount;
++    uint32_t nextConnId;
++    struct sConnTrackRegistry* next;
++} ConnTrackRegistry;
++
++static ConnTrackRegistry* g_connTrackRegistries = NULL;
++
++/* Portable strdup with NULL -> "" (MSVC deprecates strdup, C4996). */
++static char* connTrack_copyString(const char* s)
++{
++    size_t n;
++    char* copy;
++    if (s == NULL)
++        s = "";
++    n = strlen(s) + 1;
++    copy = (char*) malloc(n);
++    if (copy != NULL)
++        memcpy(copy, s, n);
++    return copy;
++}
++
++static ConnTrackRegistry* connTrack_find(IedServer server)
++{
++    ConnTrackRegistry* reg = g_connTrackRegistries;
++    while (reg != NULL && reg->server != server)
++        reg = reg->next;
++    return reg;
++}
++
++/* Caller holds reg->lock. */
++static void connTrack_pushEvent(ConnTrackRegistry* reg, uint32_t connId, int connected,
++                                uint64_t timeMs, const char* peer)
++{
++    ConnTrackEvent* ev;
++    if (reg->maxEvents <= 0)
++        return;
++    if (reg->evCount == reg->maxEvents) {
++        ev = &reg->events[reg->evHead];
++        free(ev->peer);
++        ev->peer = NULL;
++        reg->evHead = (reg->evHead + 1) % reg->maxEvents;
++        reg->evCount--;
++    }
++    ev = &reg->events[(reg->evHead + reg->evCount) % reg->maxEvents];
++    ev->connId = connId;
++    ev->connected = connected;
++    ev->timeMs = timeMs;
++    ev->peer = connTrack_copyString(peer);
++    reg->evCount++;
++}
++
++static void connTrack_indicationHandler(IedServer server, ClientConnection connection,
++                                        bool connected, void* parameter)
++{
++    ConnTrackRegistry* reg = (ConnTrackRegistry*) parameter;
++    uint64_t now;
++    (void) server;
++    if (reg == NULL)
++        return;
++    now = Hal_getTimeInMs();
++    Semaphore_wait(reg->lock);
++    if (connected) {
++        ConnTrackEntry* entry = (ConnTrackEntry*) calloc(1, sizeof(ConnTrackEntry));
++        if (entry != NULL) {
++            entry->connId = reg->nextConnId++;
++            entry->connectedAtMs = now;
++            entry->peer = connTrack_copyString(ClientConnection_getPeerAddress(connection));
++            entry->local = connTrack_copyString(ClientConnection_getLocalAddress(connection));
++            entry->key = (void*) connection;
++            entry->next = reg->entries;
++            reg->entries = entry;
++            connTrack_pushEvent(reg, entry->connId, 1, now, entry->peer);
++        }
++    } else {
++        ConnTrackEntry** link = &reg->entries;
++        while (*link != NULL && (*link)->key != (void*) connection)
++            link = &(*link)->next;
++        if (*link != NULL) {
++            ConnTrackEntry* entry = *link;
++            *link = entry->next;
++            connTrack_pushEvent(reg, entry->connId, 0, now, entry->peer);
++            free(entry->peer);
++            free(entry->local);
++            free(entry);
++        }
++    }
++    Semaphore_post(reg->lock);
++}
++
++bool IedServer_connectionTrackingEnable(IedServer self, int maxEvents)
++{
++    ConnTrackRegistry* reg;
++    if (self == NULL || IedServer_isRunning(self))
++        return false;
++    if (connTrack_find(self) != NULL)
++        return true;   /* already enabled */
++    if (maxEvents < 0)
++        maxEvents = 0;
++    if (maxEvents > 65536)
++        maxEvents = 65536;
++    reg = (ConnTrackRegistry*) calloc(1, sizeof(ConnTrackRegistry));
++    if (reg == NULL)
++        return false;
++    reg->lock = Semaphore_create(1);
++    if (reg->lock == NULL) {
++        free(reg);
++        return false;
++    }
++    if (maxEvents > 0) {
++        reg->events = (ConnTrackEvent*) calloc((size_t) maxEvents, sizeof(ConnTrackEvent));
++        if (reg->events == NULL) {
++            Semaphore_destroy(reg->lock);
++            free(reg);
++            return false;
++        }
++    }
++    reg->server = self;
++    reg->maxEvents = maxEvents;
++    reg->nextConnId = 1;
++    reg->next = g_connTrackRegistries;
++    g_connTrackRegistries = reg;
++    IedServer_setConnectionIndicationHandler(self, connTrack_indicationHandler, reg);
++    return true;
++}
++
++bool IedServer_connectionTrackingDisable(IedServer self)
++{
++    ConnTrackRegistry** link = &g_connTrackRegistries;
++    ConnTrackRegistry* reg;
++    if (self == NULL || IedServer_isRunning(self))
++        return false;
++    while (*link != NULL && (*link)->server != self)
++        link = &(*link)->next;
++    if (*link == NULL)
++        return true;   /* not enabled: no-op */
++    reg = *link;
++    *link = reg->next;
++    IedServer_setConnectionIndicationHandler(self, NULL, NULL);
++    while (reg->entries != NULL) {
++        ConnTrackEntry* entry = reg->entries;
++        reg->entries = entry->next;
++        free(entry->peer);
++        free(entry->local);
++        free(entry);
++    }
++    if (reg->events != NULL) {
++        int i;
++        for (i = 0; i < reg->evCount; i++)
++            free(reg->events[(reg->evHead + i) % reg->maxEvents].peer);
++        free(reg->events);
++    }
++    Semaphore_destroy(reg->lock);
++    free(reg);
++    return true;
++}
++
++/* Returns -1 when tracking is not enabled for this server. */
++int IedServer_connectionTrackingCount(IedServer self)
++{
++    ConnTrackRegistry* reg;
++    ConnTrackEntry* entry;
++    int count = 0;
++    if (self == NULL)
++        return -1;
++    reg = connTrack_find(self);
++    if (reg == NULL)
++        return -1;
++    Semaphore_wait(reg->lock);
++    for (entry = reg->entries; entry != NULL; entry = entry->next)
++        count++;
++    Semaphore_post(reg->lock);
++    return count;
++}
++
++/* One record per call, built under a single lock acquisition so fields cannot
++ * mix across connections: "connId;connectedAtMs;peer;local". NULL when the
++ * index is stale (connection gone between count and get) or tracking is off. */
++char* IedServer_connectionTrackingGetEntry(IedServer self, int index)
++{
++    ConnTrackRegistry* reg;
++    ConnTrackEntry* entry;
++    char* record = NULL;
++    if (self == NULL || index < 0)
++        return NULL;
++    reg = connTrack_find(self);
++    if (reg == NULL)
++        return NULL;
++    Semaphore_wait(reg->lock);
++    entry = reg->entries;
++    while (entry != NULL && index > 0) {
++        entry = entry->next;
++        index--;
++    }
++    if (entry != NULL) {
++        const char* peer = entry->peer ? entry->peer : "";
++        const char* local = entry->local ? entry->local : "";
++        size_t size = strlen(peer) + strlen(local) + 64;
++        record = (char*) malloc(size);
++        if (record != NULL)
++            snprintf(record, size, "%u;%llu;%s;%s", entry->connId,
++                     (unsigned long long) entry->connectedAtMs, peer, local);
++    }
++    Semaphore_post(reg->lock);
++    return record;
++}
++
++/* Pops the oldest queued connect/disconnect event:
++ * "connId;connected;timeMs;peer" (connected: 1/0). NULL when the queue is
++ * empty or tracking is off. */
++char* IedServer_connectionTrackingPopEvent(IedServer self)
++{
++    ConnTrackRegistry* reg;
++    char* record = NULL;
++    if (self == NULL)
++        return NULL;
++    reg = connTrack_find(self);
++    if (reg == NULL)
++        return NULL;
++    Semaphore_wait(reg->lock);
++    if (reg->evCount > 0) {
++        ConnTrackEvent* ev = &reg->events[reg->evHead];
++        const char* peer = ev->peer ? ev->peer : "";
++        size_t size = strlen(peer) + 64;
++        record = (char*) malloc(size);
++        if (record != NULL)
++            snprintf(record, size, "%u;%d;%llu;%s", ev->connId, ev->connected,
++                     (unsigned long long) ev->timeMs, peer);
++        free(ev->peer);
++        ev->peer = NULL;
++        reg->evHead = (reg->evHead + 1) % reg->maxEvents;
++        reg->evCount--;
++    }
++    Semaphore_post(reg->lock);
++    return record;
++}
++%}
++
++/* The record/event getters return malloc'd buffers that Python must own.
++ * %newobject makes SWIG free them after conversion; the explicit newfree
++ * typemap forces free() (the C++-mode default would be delete[]). No other
++ * wrapped function returns a %newobject char*, so the global typemap only
++ * affects these two. */
++%newobject IedServer_connectionTrackingGetEntry;
++%newobject IedServer_connectionTrackingPopEvent;
++%typemap(newfree) char* { free($1); }
++
++bool IedServer_connectionTrackingEnable(IedServer self, int maxEvents);
++bool IedServer_connectionTrackingDisable(IedServer self);
++int IedServer_connectionTrackingCount(IedServer self);
++char* IedServer_connectionTrackingGetEntry(IedServer self, int index);
++char* IedServer_connectionTrackingPopEvent(IedServer self);
++
+ /* Goose Subscriber section */
+ %{
+ struct sGooseSubscriber;
+@@ -87,9 +966,47 @@
  }
  %}
  
@@ -669,7 +978,7 @@
  void GooseSubscriber_setDstMac(GooseSubscriber subscriber,
                                 uint8_t dst_mac_0,
                                 uint8_t dst_mac_1,
-@@ -98,6 +711,46 @@
+@@ -98,6 +1015,47 @@
                                 uint8_t dst_mac_4,
                                 uint8_t dst_mac_5);
  
@@ -680,7 +989,8 @@
 +#include "sv_subscriber.h"
 +%}
 +/* Deprecated SV aliases: declared in the headers but NOT compiled into the
-+ * v1.6.1 library. Without these %ignore's SWIG emits wrappers that reference
++ * v1.6.x library (checked against v1.6.1 and v1.6.2). Without these %ignore's
++ * SWIG emits wrappers that reference
 + * undefined symbols, so `import pyiec61850.pyiec61850` fails to load with
 + * "undefined symbol: SampledValuesPublisher_create". Use the real SVPublisher_*
 + * / SV_ASDU replacements (SVPublisher_ASDU_*) instead. */
@@ -716,7 +1026,7 @@
  /* Event Handler section */
  %feature("director") RCBHandler;
  %feature("director") GooseHandler;
-@@ -105,12 +758,16 @@
+@@ -105,12 +1063,16 @@
  %feature("director") CheckHandlerForPython;
  %feature("director") WaitForExecutionHandlerForPython;
  %feature("director") ControlHandlerForPython;
@@ -733,7 +1043,7 @@
  std::map< std::string, EventSubscriber*> EventSubscriber::m_subscriber_map = {};
  %}
  
-@@ -119,15 +776,37 @@
+@@ -119,15 +1081,37 @@
  %include "eventHandlers/gooseHandler.hpp"
  %include "eventHandlers/commandTermHandler.hpp"
  %include "eventHandlers/controlActionHandler.hpp"
@@ -771,7 +1081,7 @@
  void CommParameters_setDstAddress(CommParameters *gooseCommParameters,
                                    uint8_t dst_mac_0,
                                    uint8_t dst_mac_1,
-@@ -146,6 +825,8 @@
+@@ -146,6 +1130,8 @@
  %}
  %include "goose_publisher.h"
  void LinkedList_destroyDeep_MmsValueDelete(LinkedList dataSetValues);

@@ -84,6 +84,32 @@ if error == pyiec61850.IED_ERROR_OK:
 pyiec61850.IedConnection_destroy(connection)
 ```
 
+### Server Connection Monitoring
+
+An `IedServer` can track its client connections for polling-based session
+monitoring (per-connection IP:port, connect time, live duration, and
+connect/disconnect events). The registry lives in C and never touches the
+GIL, so it also works when a client connects from the same process:
+
+```python
+from pyiec61850.server import IedServer, ServerConfig
+
+with IedServer("model.cfg", ServerConfig(port=102)) as server:
+    server.enable_connection_tracking()   # must be called before start()
+    server.start(102)
+
+    for conn in server.get_connections():
+        print(conn.conn_id, conn.peer_address, conn.duration)
+
+    for event in server.poll_connection_events():
+        print(event.kind.value, event.peer_address, event.timestamp)
+```
+
+Note: libiec61850 does not report a disconnect *reason* — only the fact and
+time of connect/disconnect. Tracking occupies the server's single
+connection-indication handler slot. See
+[`examples/18_server_connection_monitoring.py`](https://github.com/f0rw4rd/pyiec61850-ng/blob/main/examples/18_server_connection_monitoring.py).
+
 ### Examples
 
 For comprehensive examples, see the [examples directory](https://github.com/f0rw4rd/pyiec61850-ng/tree/main/examples):

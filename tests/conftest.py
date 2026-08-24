@@ -30,6 +30,7 @@ and no hang is possible, so it is a no-op.
 from __future__ import annotations
 
 import functools
+import gc
 import os
 import types
 import unittest.mock as _mock
@@ -79,6 +80,29 @@ def _install_mock_safe_native_guard() -> None:
 
 
 _install_mock_safe_native_guard()
+
+
+@pytest.fixture(autouse=True)
+def _flush_pending_finalizers():
+    """Run pending __del__s before each unit test, outside any mock context.
+
+    Wrapper objects left running by earlier tests (an ``IedServer`` that a
+    test started but never stopped) sit in mock-held reference cycles until
+    the garbage collector runs. If that happens *inside* a later test's
+    ``patch(... .iec61850)`` block, the finalizer's ``stop -> destroy`` calls
+    land in that test's mock and corrupt its call counts (seen as
+    ``IedServer_destroy`` "called 3 times" in an unrelated test). Collecting
+    up front makes the finalizers hit the real module instead, where the
+    mock-safe guard above neutralises them.
+
+    This must be a FULL collection: a young-generation pass misses dead
+    cycles already promoted to gen 2, which an automatic collection would
+    then free at an arbitrary point mid-test — the exact failure again.
+    The cost (~5 ms/test) is the price of deterministic mock call counts.
+    """
+    if not _IS_INTEGRATION:
+        gc.collect()
+    yield
 
 
 def _native_extension_importable() -> bool:

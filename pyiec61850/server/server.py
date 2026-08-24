@@ -17,7 +17,8 @@ Example:
 """
 
 import logging
-from typing import Any, Callable, Dict, Optional
+from datetime import datetime, timezone
+from typing import Any, Callable, Dict, List, Optional
 
 try:
     import pyiec61850.pyiec61850 as iec61850
@@ -37,9 +38,59 @@ from .exceptions import (
     ServerError,
     UpdateError,
 )
-from .types import ServerConfig
+from .types import ConnectionEvent, ConnectionEventKind, ConnectionInfo, ServerConfig
 
 logger = logging.getLogger(__name__)
+
+
+def _ms_to_datetime(ms: int) -> datetime:
+    return datetime.fromtimestamp(ms / 1000.0, tz=timezone.utc)
+
+
+def _parse_connection_record(record: Optional[str]) -> Optional[ConnectionInfo]:
+    """Parse a native "connId;connectedAtMs;peer;local" tracking record.
+
+    Returns None for a NULL/malformed record (a stale index between the
+    count and get calls is expected, not an error).
+    """
+    if not record:
+        return None
+    parts = record.split(";", 3)
+    if len(parts) != 4:
+        return None
+    try:
+        conn_id = int(parts[0])
+        connected_at_ms = int(parts[1])
+    except ValueError:
+        return None
+    return ConnectionInfo(
+        conn_id=conn_id,
+        peer_address=parts[2],
+        local_address=parts[3],
+        connected_at=_ms_to_datetime(connected_at_ms),
+    )
+
+
+def _parse_connection_event(record: Optional[str]) -> Optional[ConnectionEvent]:
+    """Parse a native "connId;connected;timeMs;peer" event record."""
+    if not record:
+        return None
+    parts = record.split(";", 3)
+    if len(parts) != 4:
+        return None
+    try:
+        conn_id = int(parts[0])
+        connected = int(parts[1])
+        time_ms = int(parts[2])
+    except ValueError:
+        return None
+    kind = ConnectionEventKind.CONNECTED if connected else ConnectionEventKind.DISCONNECTED
+    return ConnectionEvent(
+        conn_id=conn_id,
+        kind=kind,
+        timestamp=_ms_to_datetime(time_ms),
+        peer_address=parts[3],
+    )
 
 
 class IedServer:
@@ -84,6 +135,11 @@ class IedServer:
         # Control handler references (prevent GC)
         self._control_subscribers: Dict[str, Any] = {}
         self._control_handlers: Dict[str, Any] = {}
+
+        # Connection tracking (enable_connection_tracking / get_connections)
+        self._track_connections = False
+        self._track_max_events = 256
+        self._tracking_installed = False
 
         # Load model if path provided
         if model_path:
@@ -198,6 +254,20 @@ class IedServer:
             if not self._server:
                 raise ServerError("Failed to create IedServer")
 
+            # Install connection tracking before the server starts accepting
+            # connections (the native enable is refused on a running server).
+            if self._track_connections:
+                if not hasattr(iec61850, "IedServer_connectionTrackingEnable"):
+                    raise ServerError(
+                        "Connection tracking is not available in this build of the "
+                        "native bindings (requires pyiec61850-ng >= 1.6.2.1)"
+                    )
+                if not iec61850.IedServer_connectionTrackingEnable(
+                    self._server, self._track_max_events
+                ):
+                    raise ServerError("Failed to enable connection tracking")
+                self._tracking_installed = True
+
             # Start server
             iec61850.IedServer_start(self._server, port)
 
@@ -263,6 +333,18 @@ class IedServer:
         """Clean up all native resources."""
         self._control_subscribers.clear()
         self._control_handlers.clear()
+
+        # The native disable is refused while the server runs (the tracking
+        # handler may be mid-callback on a server thread), so stop first.
+        if self._server and self._tracking_installed:
+            try:
+                if iec61850.IedServer_isRunning(self._server):
+                    iec61850.IedServer_stop(self._server)
+                if not iec61850.IedServer_connectionTrackingDisable(self._server):
+                    logger.warning("Failed to disable connection tracking during cleanup")
+            except Exception as e:
+                logger.warning(f"Error disabling connection tracking: {e}")
+            self._tracking_installed = False
 
         if self._server:
             try:
@@ -560,6 +642,103 @@ class IedServer:
             return iec61850.IedServer_getNumberOfOpenConnections(self._server)
         except Exception:
             return 0
+
+    def enable_connection_tracking(self, max_events: int = 256) -> None:
+        """
+        Enable per-connection tracking for this server.
+
+        Must be called before start(). While enabled, the wrapper mirrors the
+        server's client connections in a native, GIL-free registry that
+        get_connections() and poll_connection_events() poll — safe even when a
+        client connects from the same process (a Python connection callback
+        would deadlock on the GIL there).
+
+        Note: tracking occupies the server's single connection-indication
+        handler slot, and libiec61850 does not report a disconnect *reason* —
+        only the fact and time of connect/disconnect.
+
+        Args:
+            max_events: Size of the connect/disconnect event queue polled by
+                poll_connection_events(); oldest events are dropped on
+                overflow. 0 disables event queueing (get_connections() still
+                works).
+
+        Raises:
+            AlreadyRunningError: If the server is already running
+            ValueError: If max_events is negative
+        """
+        if self._running:
+            raise AlreadyRunningError()
+        if max_events < 0:
+            raise ValueError("max_events must be >= 0")
+        self._track_connections = True
+        self._track_max_events = max_events
+
+    def get_connections(self) -> List[ConnectionInfo]:
+        """
+        List the currently-open client connections.
+
+        Returns:
+            One ConnectionInfo (peer/local address, connect time, live
+            duration) per open connection; order is unspecified.
+
+        Raises:
+            NotRunningError: If server is not running
+            ServerError: If connection tracking was not enabled before start()
+        """
+        if not self._running:
+            raise NotRunningError()
+        if not self._tracking_installed:
+            raise ServerError(
+                "Connection tracking is not enabled - call enable_connection_tracking() "
+                "before start()"
+            )
+
+        count = iec61850.IedServer_connectionTrackingCount(self._server)
+        if not isinstance(count, int) or count < 0:
+            return []
+
+        connections = []
+        for index in range(count):
+            record = iec61850.IedServer_connectionTrackingGetEntry(self._server, index)
+            info = _parse_connection_record(record)
+            if info is not None:
+                connections.append(info)
+        return connections
+
+    def poll_connection_events(self, max_events: Optional[int] = None) -> List[ConnectionEvent]:
+        """
+        Drain queued connect/disconnect events (oldest first).
+
+        Args:
+            max_events: Maximum number of events to return, or None to drain
+                the whole queue.
+
+        Returns:
+            ConnectionEvent list; each event carries the connection id, kind
+            (CONNECTED/DISCONNECTED), timestamp, and peer address.
+
+        Raises:
+            NotRunningError: If server is not running
+            ServerError: If connection tracking was not enabled before start()
+        """
+        if not self._running:
+            raise NotRunningError()
+        if not self._tracking_installed:
+            raise ServerError(
+                "Connection tracking is not enabled - call enable_connection_tracking() "
+                "before start()"
+            )
+
+        events = []
+        while max_events is None or len(events) < max_events:
+            record = iec61850.IedServer_connectionTrackingPopEvent(self._server)
+            if not record:
+                break
+            event = _parse_connection_event(record)
+            if event is not None:
+                events.append(event)
+        return events
 
     def lock_data_model(self) -> None:
         """

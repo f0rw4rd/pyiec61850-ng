@@ -38,6 +38,9 @@ from .types import (
     CONTROL_OBJECT_UNDEFINED,
     CONTROL_TEMPORARILY_UNAVAILABLE,
     ClientConnection,
+    ConnectionEvent,
+    ConnectionEventKind,
+    ConnectionInfo,
     DataAttributeInfo,
     ServerConfig,
 )
@@ -50,6 +53,9 @@ __all__ = [
     # Types
     "ServerConfig",
     "ClientConnection",
+    "ConnectionInfo",
+    "ConnectionEvent",
+    "ConnectionEventKind",
     "DataAttributeInfo",
     # Constants
     "CONTROL_ACCEPTED",

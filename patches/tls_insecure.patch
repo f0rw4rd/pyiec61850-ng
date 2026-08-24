@@ -1,8 +1,8 @@
 diff --git a/hal/inc/tls_config.h b/hal/inc/tls_config.h
-index fd06f1d..f6f0d5c 100644
+index 672e5a5..eab69a9 100644
 --- a/hal/inc/tls_config.h
 +++ b/hal/inc/tls_config.h
-@@ -169,6 +169,17 @@ TLSConfiguration_setSessionResumptionInterval(TLSConfiguration self, int interva
+@@ -188,6 +188,17 @@ TLSConfiguration_setSessionResumptionInterval(TLSConfiguration self, int interva
  PAL_API void
  TLSConfiguration_setChainValidation(TLSConfiguration self, bool value);
  
@@ -18,13 +18,13 @@ index fd06f1d..f6f0d5c 100644
 +TLSConfiguration_setInsecure(TLSConfiguration self, bool value);
 +
  /**
-  * \brief Enables or disables the verification of validity times for certificates and CRLs
+  * \brief Enabled or disables the verification of validity times for certificates and CRLs
   *
 diff --git a/hal/tls/mbedtls3/tls_mbedtls.c b/hal/tls/mbedtls3/tls_mbedtls.c
-index ced463a..7cc77c5 100644
+index 41a10e7..58166ab 100644
 --- a/hal/tls/mbedtls3/tls_mbedtls.c
 +++ b/hal/tls/mbedtls3/tls_mbedtls.c
-@@ -71,6 +71,7 @@ struct sTLSConfiguration
+@@ -104,6 +104,7 @@ struct sTLSConfiguration
      bool chainValidation;
      bool allowOnlyKnownCertificates;
      bool timeValidation;
@@ -32,20 +32,25 @@ index ced463a..7cc77c5 100644
  
      /* TLS session renegotiation interval in milliseconds */
      int renegotiationTimeInMs;
-@@ -140,6 +141,12 @@ verifyCertificate(void* parameter, mbedtls_x509_crt* crt, int certificate_depth,
+@@ -579,6 +580,17 @@ verifyCertificate(void* parameter, mbedtls_x509_crt* crt, int certificate_depth,
  {
      TLSSocket self = (TLSSocket)parameter;
  
 +    /* pyiec61850-ng: insecure mode accepts any peer certificate */
-+    if (self->tlsConfig->insecure) {
++    if (self->tlsConfig->insecure)
++    {
 +        *flags = 0;
++
++        if (certificate_depth == 0)
++            self->lastCertVerifyFlags = 0;
++
 +        return 0;
 +    }
 +
      DEBUG_PRINT("TLS", "Verify cert: depth %i\n", certificate_depth);
- 
      DEBUG_PRINT("TLS", "   flags: %08x\n", *flags);
-@@ -398,6 +405,7 @@ TLSConfiguration_create()
+ 
+@@ -906,6 +918,7 @@ TLSConfiguration_create()
  
          /* default behaviour is to check for valid-from and expiration times */
          self->timeValidation = true;
@@ -53,7 +58,7 @@ index ced463a..7cc77c5 100644
          self->setupComplete = false;
  
          self->eventHandler = NULL;
-@@ -503,6 +511,13 @@ TLSConfiguration_setTimeValidation(TLSConfiguration self, bool value)
+@@ -1037,6 +1050,13 @@ TLSConfiguration_setTimeValidation(TLSConfiguration self, bool value)
      self->timeValidation = value;
  }
  

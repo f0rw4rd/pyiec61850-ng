@@ -643,5 +643,311 @@ class TestIedServerCrashPaths(unittest.TestCase):
                 self.assertEqual(count, 0)
 
 
+class TestConnectionRecordParsing(unittest.TestCase):
+    """Test parsing of the native connection-tracking record strings."""
+
+    def test_parse_connection_record(self):
+        from pyiec61850.server.server import _parse_connection_record
+
+        info = _parse_connection_record("3;1700000000000;10.0.0.5:53412;10.0.0.1:102")
+        self.assertIsNotNone(info)
+        self.assertEqual(info.conn_id, 3)
+        self.assertEqual(info.peer_address, "10.0.0.5:53412")
+        self.assertEqual(info.local_address, "10.0.0.1:102")
+        self.assertEqual(int(info.connected_at.timestamp() * 1000), 1700000000000)
+        self.assertIsNotNone(info.connected_at.tzinfo)
+
+    def test_parse_connection_record_ipv6(self):
+        """IPv6 addresses contain colons; the record separator is ';'."""
+        from pyiec61850.server.server import _parse_connection_record
+
+        info = _parse_connection_record("1;1700000000000;::1:53412;::1:102")
+        self.assertIsNotNone(info)
+        self.assertEqual(info.peer_address, "::1:53412")
+        self.assertEqual(info.local_address, "::1:102")
+
+    def test_parse_connection_record_invalid(self):
+        from pyiec61850.server.server import _parse_connection_record
+
+        self.assertIsNone(_parse_connection_record(None))
+        self.assertIsNone(_parse_connection_record(""))
+        self.assertIsNone(_parse_connection_record("1;2;only-three"))
+        self.assertIsNone(_parse_connection_record("x;1700000000000;peer;local"))
+        self.assertIsNone(_parse_connection_record("1;not-a-time;peer;local"))
+
+    def test_parse_connection_event(self):
+        from pyiec61850.server.server import _parse_connection_event
+        from pyiec61850.server.types import ConnectionEventKind
+
+        ev = _parse_connection_event("7;1;1700000000000;10.0.0.5:53412")
+        self.assertIsNotNone(ev)
+        self.assertEqual(ev.conn_id, 7)
+        self.assertEqual(ev.kind, ConnectionEventKind.CONNECTED)
+        self.assertEqual(ev.peer_address, "10.0.0.5:53412")
+
+        ev = _parse_connection_event("7;0;1700000005000;10.0.0.5:53412")
+        self.assertEqual(ev.kind, ConnectionEventKind.DISCONNECTED)
+
+    def test_parse_connection_event_invalid(self):
+        from pyiec61850.server.server import _parse_connection_event
+
+        self.assertIsNone(_parse_connection_event(None))
+        self.assertIsNone(_parse_connection_event(""))
+        self.assertIsNone(_parse_connection_event("7;1;123"))
+        self.assertIsNone(_parse_connection_event("7;x;123;peer"))
+
+
+class TestConnectionTypes(unittest.TestCase):
+    """Test ConnectionInfo / ConnectionEvent dataclasses."""
+
+    def test_connection_info_duration(self):
+        from datetime import datetime, timedelta, timezone
+
+        from pyiec61850.server import ConnectionInfo
+
+        info = ConnectionInfo()
+        self.assertIsNone(info.duration)
+
+        info = ConnectionInfo(
+            conn_id=1,
+            connected_at=datetime.now(timezone.utc) - timedelta(seconds=10),
+        )
+        self.assertGreaterEqual(info.duration.total_seconds(), 10)
+
+    def test_connection_info_to_dict(self):
+        from datetime import datetime, timezone
+
+        from pyiec61850.server import ConnectionInfo
+
+        info = ConnectionInfo(
+            conn_id=2,
+            peer_address="10.0.0.5:53412",
+            local_address="10.0.0.1:102",
+            connected_at=datetime.now(timezone.utc),
+        )
+        d = info.to_dict()
+        self.assertEqual(d["conn_id"], 2)
+        self.assertEqual(d["peer_address"], "10.0.0.5:53412")
+        self.assertIsNotNone(d["connected_at"])
+        self.assertGreaterEqual(d["duration_seconds"], 0)
+
+        d = ConnectionInfo().to_dict()
+        self.assertIsNone(d["connected_at"])
+        self.assertIsNone(d["duration_seconds"])
+
+    def test_connection_event_to_dict(self):
+        from datetime import datetime, timezone
+
+        from pyiec61850.server import ConnectionEvent, ConnectionEventKind
+
+        ev = ConnectionEvent(
+            conn_id=5,
+            kind=ConnectionEventKind.DISCONNECTED,
+            timestamp=datetime.now(timezone.utc),
+            peer_address="10.0.0.5:53412",
+        )
+        d = ev.to_dict()
+        self.assertEqual(d["kind"], "disconnected")
+        self.assertEqual(d["conn_id"], 5)
+        self.assertIsNotNone(d["timestamp"])
+
+
+class TestConnectionTracking(unittest.TestCase):
+    """Test IedServer connection-tracking API (mocked bindings)."""
+
+    @staticmethod
+    def _neutralize(srv):
+        # Drop native/mock handles so a GC-delayed __del__ cannot fire
+        # IedServer_destroy into a later test's mock (mock-held cycles keep
+        # these objects alive past the test method).
+        srv._running = False
+        srv._server = None
+        srv._model = None
+        srv._tracking_installed = False
+
+    def _started_server(self, mock_iec, tracking=True, max_events=256):
+        from pyiec61850.server import IedServer
+
+        mock_iec.ConfigFileParser_createModelFromConfigFileEx.return_value = Mock()
+        mock_iec.IedServer_create.return_value = Mock()
+        mock_iec.IedServer_isRunning.return_value = True
+        mock_iec.IedServer_connectionTrackingEnable.return_value = True
+        mock_iec.IedServer_connectionTrackingDisable.return_value = True
+
+        srv = IedServer("model.cfg")
+        if tracking:
+            srv.enable_connection_tracking(max_events=max_events)
+        srv.start(8102)
+        self.addCleanup(self._neutralize, srv)
+        return srv
+
+    def test_enable_before_start_installs_tracker(self):
+        with patch("pyiec61850.server.server._HAS_IEC61850", True):
+            with patch("pyiec61850.server.server.iec61850") as mock_iec:
+                srv = self._started_server(mock_iec, max_events=64)
+
+                mock_iec.IedServer_connectionTrackingEnable.assert_called_once_with(srv._server, 64)
+
+    def test_enable_while_running_raises(self):
+        with patch("pyiec61850.server.server._HAS_IEC61850", True):
+            with patch("pyiec61850.server.server.iec61850") as mock_iec:
+                from pyiec61850.server import AlreadyRunningError
+
+                srv = self._started_server(mock_iec, tracking=False)
+                with self.assertRaises(AlreadyRunningError):
+                    srv.enable_connection_tracking()
+
+    def test_enable_negative_max_events_raises(self):
+        with patch("pyiec61850.server.server._HAS_IEC61850", True):
+            with patch("pyiec61850.server.server.iec61850"):
+                from pyiec61850.server import IedServer
+
+                srv = IedServer()
+                with self.assertRaises(ValueError):
+                    srv.enable_connection_tracking(max_events=-1)
+
+    def test_start_fails_when_binding_lacks_tracking(self):
+        """Old wheels without the tracking symbols must fail start() clearly."""
+        with patch("pyiec61850.server.server._HAS_IEC61850", True):
+            with patch("pyiec61850.server.server.iec61850") as mock_iec:
+                from pyiec61850.server import IedServer, ServerError
+
+                mock_iec.ConfigFileParser_createModelFromConfigFileEx.return_value = Mock()
+                mock_iec.IedServer_create.return_value = Mock()
+                mock_iec.IedServer_isRunning.return_value = True
+                del mock_iec.IedServer_connectionTrackingEnable
+
+                srv = IedServer("model.cfg")
+                srv.enable_connection_tracking()
+                with self.assertRaises(ServerError):
+                    srv.start(8102)
+
+    def test_start_fails_when_native_enable_fails(self):
+        with patch("pyiec61850.server.server._HAS_IEC61850", True):
+            with patch("pyiec61850.server.server.iec61850") as mock_iec:
+                from pyiec61850.server import IedServer, ServerError
+
+                mock_iec.ConfigFileParser_createModelFromConfigFileEx.return_value = Mock()
+                mock_iec.IedServer_create.return_value = Mock()
+                mock_iec.IedServer_isRunning.return_value = True
+                mock_iec.IedServer_connectionTrackingEnable.return_value = False
+
+                srv = IedServer("model.cfg")
+                srv.enable_connection_tracking()
+                with self.assertRaises(ServerError):
+                    srv.start(8102)
+
+    def test_get_connections(self):
+        with patch("pyiec61850.server.server._HAS_IEC61850", True):
+            with patch("pyiec61850.server.server.iec61850") as mock_iec:
+                srv = self._started_server(mock_iec)
+
+                mock_iec.IedServer_connectionTrackingCount.return_value = 2
+                mock_iec.IedServer_connectionTrackingGetEntry.side_effect = [
+                    "1;1700000000000;10.0.0.5:53412;10.0.0.1:102",
+                    "2;1700000001000;10.0.0.6:40000;10.0.0.1:102",
+                ]
+
+                conns = srv.get_connections()
+                self.assertEqual(len(conns), 2)
+                self.assertEqual(conns[0].conn_id, 1)
+                self.assertEqual(conns[1].peer_address, "10.0.0.6:40000")
+
+    def test_get_connections_skips_stale_index(self):
+        """A NULL record (connection gone between count and get) is skipped."""
+        with patch("pyiec61850.server.server._HAS_IEC61850", True):
+            with patch("pyiec61850.server.server.iec61850") as mock_iec:
+                srv = self._started_server(mock_iec)
+
+                mock_iec.IedServer_connectionTrackingCount.return_value = 2
+                mock_iec.IedServer_connectionTrackingGetEntry.side_effect = [
+                    "1;1700000000000;10.0.0.5:53412;10.0.0.1:102",
+                    None,
+                ]
+
+                conns = srv.get_connections()
+                self.assertEqual(len(conns), 1)
+
+    def test_get_connections_tracking_off_count(self):
+        """Native count of -1 (tracking not enabled) yields an empty list."""
+        with patch("pyiec61850.server.server._HAS_IEC61850", True):
+            with patch("pyiec61850.server.server.iec61850") as mock_iec:
+                srv = self._started_server(mock_iec)
+
+                mock_iec.IedServer_connectionTrackingCount.return_value = -1
+                self.assertEqual(srv.get_connections(), [])
+
+    def test_get_connections_not_running(self):
+        with patch("pyiec61850.server.server._HAS_IEC61850", True):
+            with patch("pyiec61850.server.server.iec61850"):
+                from pyiec61850.server import IedServer, NotRunningError
+
+                srv = IedServer()
+                srv.enable_connection_tracking()
+                with self.assertRaises(NotRunningError):
+                    srv.get_connections()
+
+    def test_get_connections_without_tracking_raises(self):
+        with patch("pyiec61850.server.server._HAS_IEC61850", True):
+            with patch("pyiec61850.server.server.iec61850") as mock_iec:
+                from pyiec61850.server import ServerError
+
+                srv = self._started_server(mock_iec, tracking=False)
+                with self.assertRaises(ServerError):
+                    srv.get_connections()
+
+    def test_poll_connection_events(self):
+        with patch("pyiec61850.server.server._HAS_IEC61850", True):
+            with patch("pyiec61850.server.server.iec61850") as mock_iec:
+                from pyiec61850.server import ConnectionEventKind
+
+                srv = self._started_server(mock_iec)
+
+                mock_iec.IedServer_connectionTrackingPopEvent.side_effect = [
+                    "1;1;1700000000000;10.0.0.5:53412",
+                    "1;0;1700000005000;10.0.0.5:53412",
+                    None,
+                ]
+
+                events = srv.poll_connection_events()
+                self.assertEqual(len(events), 2)
+                self.assertEqual(events[0].kind, ConnectionEventKind.CONNECTED)
+                self.assertEqual(events[1].kind, ConnectionEventKind.DISCONNECTED)
+                self.assertEqual(events[1].conn_id, 1)
+
+    def test_poll_connection_events_respects_limit(self):
+        with patch("pyiec61850.server.server._HAS_IEC61850", True):
+            with patch("pyiec61850.server.server.iec61850") as mock_iec:
+                srv = self._started_server(mock_iec)
+
+                mock_iec.IedServer_connectionTrackingPopEvent.side_effect = [
+                    "1;1;1700000000000;peer1",
+                    "2;1;1700000001000;peer2",
+                ]
+
+                events = srv.poll_connection_events(max_events=1)
+                self.assertEqual(len(events), 1)
+                self.assertEqual(mock_iec.IedServer_connectionTrackingPopEvent.call_count, 1)
+
+    def test_stop_disables_tracking_before_destroy(self):
+        with patch("pyiec61850.server.server._HAS_IEC61850", True):
+            with patch("pyiec61850.server.server.iec61850") as mock_iec:
+                srv = self._started_server(mock_iec)
+                server_handle = srv._server
+
+                srv.stop()
+
+                mock_iec.IedServer_connectionTrackingDisable.assert_called_once_with(server_handle)
+                mock_iec.IedServer_destroy.assert_called_once_with(server_handle)
+                self.assertFalse(srv._tracking_installed)
+
+    def test_stop_without_tracking_never_calls_disable(self):
+        with patch("pyiec61850.server.server._HAS_IEC61850", True):
+            with patch("pyiec61850.server.server.iec61850") as mock_iec:
+                srv = self._started_server(mock_iec, tracking=False)
+                srv.stop()
+                mock_iec.IedServer_connectionTrackingDisable.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()
