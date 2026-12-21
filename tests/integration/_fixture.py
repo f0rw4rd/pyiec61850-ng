@@ -35,9 +35,9 @@ from pyiec61850.mms import MMSClient
 
 INTEGRATION_ENV = "PYIEC61850_INTEGRATION"
 TESTSERVER_OVERRIDE_ENV = "PYIEC61850_TESTSERVER"  # "host:port" to skip container mgmt
-# :v2 — the image now also ships tls_server_example; the tag bump forces a
+# :v3 — server built from libiec61850 v1.6.3 (was v1.6.0); the tag bump forces a
 # rebuild on machines that still have the old image cached.
-IMAGE_TAG = "local/iec61850-testserver:v2"
+IMAGE_TAG = "local/iec61850-testserver:v3"
 CONTAINER_NAME = "pyiec61850-integration-testsrv"
 HOST_PORT = 11102  # avoid clashing with local services
 CONTAINER_PORT = 102

@@ -14,13 +14,17 @@ RUN apt-get update && apt-get install -y \
 # Set working directory
 WORKDIR /build
 
-# Download and extract libiec61850 v1.6.0
-RUN wget https://github.com/mz-automation/libiec61850/archive/refs/tags/v1.6.0.tar.gz \
-    && tar -xzf v1.6.0.tar.gz \
-    && rm v1.6.0.tar.gz
+# Keep in step with the libiec61850 version bundled in the wheel (Dockerfile)
+# so the integration suite exercises the same server-side code.
+ARG LIBIEC61850_VERSION=1.6.3
+
+RUN wget https://github.com/mz-automation/libiec61850/archive/refs/tags/v${LIBIEC61850_VERSION}.tar.gz \
+    && tar -xzf v${LIBIEC61850_VERSION}.tar.gz \
+    && rm v${LIBIEC61850_VERSION}.tar.gz \
+    && mv libiec61850-${LIBIEC61850_VERSION} libiec61850
 
 # Download and setup mbedTLS for TLS support
-RUN cd libiec61850-1.6.0/third_party && \
+RUN cd libiec61850/third_party && \
     mkdir -p mbedtls && \
     cd mbedtls && \
     wget https://github.com/Mbed-TLS/mbedtls/archive/refs/tags/v2.28.0.tar.gz && \
@@ -29,7 +33,7 @@ RUN cd libiec61850-1.6.0/third_party && \
     rm v2.28.0.tar.gz
 
 # Build libiec61850 with examples
-WORKDIR /build/libiec61850-1.6.0
+WORKDIR /build/libiec61850
 RUN mkdir build && cd build && \
     cmake .. && \
     make -j$(nproc)
