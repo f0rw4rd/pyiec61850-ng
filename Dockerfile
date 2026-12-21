@@ -1,6 +1,6 @@
 # Build manylinux wheels for pyiec61850-ng.
 #
-# One wheel per CPython version (cp39..cp314), each repaired with auditwheel so
+# One wheel per CPython version (cp39..cp315), each repaired with auditwheel so
 # it carries an honest `cpXY-cpXY-manylinux_2_28_<arch>` tag, a clean $ORIGIN
 # RPATH, and the bundled libiec61850.so relocated into pyiec61850.libs/.
 #
@@ -21,7 +21,7 @@ ARG MBEDTLS_SHA256=
 ARG PACKAGE_VERSION=0.0.0
 ARG SWIG_VERSION=4.1.1
 # Space-separated CPython tags to build (must exist under /opt/python/<tag>).
-ARG PYTHON_BUILDS="cp39-cp39 cp310-cp310 cp311-cp311 cp312-cp312 cp313-cp313 cp314-cp314"
+ARG PYTHON_BUILDS="cp39-cp39 cp310-cp310 cp311-cp311 cp312-cp312 cp313-cp313 cp314-cp314 cp315-cp315"
 
 # Build dependencies (manylinux_2_28 == AlmaLinux 8; modern gcc on PATH).
 RUN dnf install -y --setopt=install_weak_deps=False \
