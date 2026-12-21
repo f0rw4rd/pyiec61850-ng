@@ -25,6 +25,7 @@ from ._fixture import INTEGRATION_ENV
 
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 _WORKER = "tests/integration/_goose_roundtrip_worker.py"
+_EDGE_WORKER = "tests/integration/_goose_edge_worker.py"
 
 
 class TestGooseRoundtripDocker(unittest.TestCase):
@@ -41,7 +42,7 @@ class TestGooseRoundtripDocker(unittest.TestCase):
         except ImportError as e:
             raise unittest.SkipTest(f"native extension not built in repo: {e}")
 
-    def test_publish_subscribe_roundtrip(self):
+    def _run_worker(self, worker: str, *args: str) -> subprocess.CompletedProcess:
         cmd = [
             "docker",
             "run",
@@ -55,14 +56,16 @@ class TestGooseRoundtripDocker(unittest.TestCase):
             "PYTHONPATH=/repo",
             "python:3.13-slim",
             "python",
-            _WORKER,
-            "lo",
-            "lo",
+            worker,
+            *args,
         ]
         try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+            return subprocess.run(cmd, capture_output=True, text=True, timeout=180)
         except subprocess.TimeoutExpired:
-            self.fail("GOOSE round-trip container timed out")
+            self.fail(f"GOOSE container ({worker}) timed out")
+
+    def test_publish_subscribe_roundtrip(self):
+        proc = self._run_worker(_WORKER, "lo", "lo")
         self.assertIn(
             "ROUNDTRIP_OK",
             proc.stdout,
@@ -70,6 +73,18 @@ class TestGooseRoundtripDocker(unittest.TestCase):
             f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}",
         )
         self.assertIn("parse_error=0", proc.stdout, msg=proc.stdout)
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+
+    def test_receiver_frame_length_edge_cases(self):
+        # Guards the receiver length checks we now get from upstream instead
+        # of a local backport: exact-size frames accepted (#603), malformed
+        # lengths dropped without crashing (LIB61850-440).
+        proc = self._run_worker(_EDGE_WORKER, "lo")
+        self.assertIn(
+            "EDGE_OK",
+            proc.stdout,
+            msg=f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}",
+        )
         self.assertEqual(proc.returncode, 0, msg=proc.stderr)
 
 
