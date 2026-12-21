@@ -60,9 +60,15 @@ class TestGooseReceiverSafety(unittest.TestCase):
         try:
             iec.GooseReceiver_startThreadless(recv)
         except Exception:
-            # May fail if lo not available, that's OK for this test
             iec.GooseReceiver_destroy(recv)
-            return
+            self.skipTest("GooseReceiver_startThreadless failed on lo")
+
+        # The returned EthernetSocket is boxed by SWIG and never None, even
+        # when the raw socket could not be opened (no CAP_NET_RAW). Only
+        # isRunning tells whether the receiver actually started.
+        if not iec.GooseReceiver_isRunning(recv):
+            iec.GooseReceiver_destroy(recv)
+            self.skipTest("raw socket unavailable (needs CAP_NET_RAW)")
 
         with self.assertRaises(RuntimeError):
             iec.GooseReceiver_start(recv)
