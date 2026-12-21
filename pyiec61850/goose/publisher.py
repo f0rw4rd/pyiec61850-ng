@@ -90,6 +90,7 @@ class GoosePublisher:
         self._dst_mac: bytes = b"\x01\x0c\xcd\x01\x00\x00"
         self._vlan_id: int = 0
         self._vlan_priority: int = 4
+        self._vlan_set: bool = False
         self._time_allowed_to_live: int = 2000
         self._needs_commissioning: bool = False
 
@@ -213,6 +214,7 @@ class GoosePublisher:
             raise ConfigurationError("vlan_priority", "must be 0-7")
         self._vlan_id = vlan_id
         self._vlan_priority = vlan_priority
+        self._vlan_set = True
 
     def set_time_allowed_to_live(self, time_ms: int) -> None:
         """
@@ -273,9 +275,12 @@ class GoosePublisher:
             if self._dst_mac:
                 iec61850.CommParameters_setDstAddress(self._comm_params, *self._dst_mac[:6])
 
-            # Create publisher
+            # Create publisher. The 802.1Q VLAN tag (priority + id set on
+            # CommParameters above) is only emitted when useVlanTag is true, so
+            # honor set_vlan() — hard-coding False dropped the configured VLAN
+            # and published untagged frames.
             self._publisher = iec61850.GoosePublisher_createEx(
-                self._comm_params, self._interface, False
+                self._comm_params, self._interface, self._vlan_set
             )
 
             if not self._publisher:
@@ -325,10 +330,16 @@ class GoosePublisher:
             if not data_set_values:
                 raise PublishError("Failed to create value list")
 
-            for val in values:
+            for idx, val in enumerate(values):
                 mms_val = self._create_mms_value(val)
-                if mms_val:
-                    iec61850.LinkedList_add(data_set_values, mms_val)
+                if not mms_val:
+                    # Never emit a data set shorter than the input: a dropped
+                    # entry silently shifts every later position. Fail loudly.
+                    raise PublishError(
+                        f"could not encode value at index {idx} ({val!r}, "
+                        f"type {type(val).__name__}) as an MmsValue"
+                    )
+                iec61850.LinkedList_add(data_set_values, mms_val)
 
             result = iec61850.GoosePublisher_publish(self._publisher, data_set_values)
 
@@ -343,8 +354,13 @@ class GoosePublisher:
             raise PublishError(str(e))
         finally:
             if data_set_values:
+                # LinkedList_destroyDeep(list, MmsValue_delete) cannot work from
+                # Python: a Python function is not a C function pointer, so the
+                # call always raised TypeError and silently fell back to a
+                # shallow free — leaking each MmsValue's internals every publish.
+                # Use the C helper that hard-codes MmsValue_delete as the free fn.
                 try:
-                    iec61850.LinkedList_destroyDeep(data_set_values, iec61850.MmsValue_delete)
+                    iec61850.LinkedList_destroyDeep_MmsValueDelete(data_set_values)
                 except Exception:
                     try:
                         iec61850.LinkedList_destroy(data_set_values)
@@ -383,7 +399,12 @@ class GoosePublisher:
             if isinstance(value, bool):
                 return iec61850.MmsValue_newBoolean(value)
             elif isinstance(value, int):
-                return iec61850.MmsValue_newIntegerFromInt32(value)
+                # Select integer width like mms/client.py: a value outside the
+                # int32 range must use the 64-bit constructor, otherwise the
+                # int32 constructor raises OverflowError and the entry is lost.
+                if -(2**31) <= value < 2**31:
+                    return iec61850.MmsValue_newIntegerFromInt32(value)
+                return iec61850.MmsValue_newIntegerFromInt64(value)
             elif isinstance(value, float):
                 return iec61850.MmsValue_newFloat(value)
             elif isinstance(value, str):

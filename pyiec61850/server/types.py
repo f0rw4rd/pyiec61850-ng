@@ -22,6 +22,10 @@ class ServerConfig:
     enable_dynamic_datasets: bool = True
     enable_file_service: bool = False
     enable_goose_publishing: bool = False
+    # Optional native TLSConfiguration handle. When set, the server is created
+    # with TLS; either way the IedServerConfig fields above are applied at
+    # create time.
+    tls: Optional[Any] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -127,13 +131,28 @@ class DataAttributeInfo:
         return result
 
 
-# Control handler result constants
-CONTROL_ACCEPTED = 0
+# Control handler result constants.
+#
+# set_control_handler installs a *control* handler, whose callback return value
+# is a libiec61850 ControlHandlerResult: FAILED=0, OK=1, WAITING=2. Return
+# CONTROL_RESULT_OK to accept a command. (The previous CONTROL_ACCEPTED=0
+# constant was wrong twice over: it was a CheckHandlerResult name, and its
+# native value is -1 not 0 — a handler returning it reported the command
+# FAILED.)
+CONTROL_RESULT_FAILED = 0
+CONTROL_RESULT_OK = 1
+CONTROL_RESULT_WAITING = 2
+
+# CheckHandlerResult constants (for a check/perform-check handler): ACCEPTED=-1,
+# then the fault codes. Values match the native CheckHandlerResult enum.
+CONTROL_ACCEPTED = -1
 CONTROL_HARDWARE_FAULT = 1
 CONTROL_TEMPORARILY_UNAVAILABLE = 2
 CONTROL_OBJECT_ACCESS_DENIED = 3
 CONTROL_OBJECT_UNDEFINED = 4
+CONTROL_VALUE_INVALID = 11
 
-# Check handler result constants
-CHECK_OK = 0
-CHECK_FAILED = 1
+# Backwards-compatible check-handler aliases. CHECK_OK is the accept value of a
+# CheckHandlerResult (CONTROL_ACCEPTED == -1), not 0.
+CHECK_OK = CONTROL_ACCEPTED
+CHECK_FAILED = CONTROL_HARDWARE_FAULT

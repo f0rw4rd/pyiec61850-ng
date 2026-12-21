@@ -167,25 +167,28 @@ class LogClient:
         conn = self._get_connection()
         result = LogQueryResult()
 
-        try:
-            query_result = iec61850.IedConnection_queryLogAfter(
-                conn, log_ref, entry_id, timestamp_ms
+        if not hasattr(iec61850, "pyWrap_queryLogAfter"):
+            raise LogQueryError(
+                log_ref,
+                "log queries require the pyWrap_queryLogAfter binding helper "
+                "(rebuild wheel >= 1.6.2.1); the raw IedConnection_queryLogAfter "
+                "takes an un-wrappable bool* moreFollows out-param",
             )
 
-            if isinstance(query_result, tuple):
-                entries_list, error = query_result[0], query_result[-1]
-                if error != iec61850.IED_ERROR_OK:
-                    raise LogQueryError(log_ref, f"error {error}")
-            else:
-                entries_list = query_result
+        # entry_id must be an MmsValue for the native query; accept a raw
+        # MmsValue or None (query from the beginning).
+        try:
+            entries_list, more_follows = iec61850.pyWrap_queryLogAfter(
+                conn, log_ref, entry_id, timestamp_ms
+            )
 
             if entries_list:
                 result.entries = self._parse_journal_entries(entries_list)
                 result.entry_count = len(result.entries)
-                try:
-                    iec61850.LinkedList_destroy(entries_list)
-                except Exception as e:
-                    logger.debug("destroying journal entries list: %s", e)
+                # queryLog entries are MmsJournalEntry objects; free the list
+                # deeply so each entry's entryID/variables are released too.
+                self._destroy_journal_list(entries_list)
+            result.more_follows = bool(more_follows)
 
             return result
 
@@ -220,25 +223,24 @@ class LogClient:
         conn = self._get_connection()
         result = LogQueryResult()
 
-        try:
-            query_result = iec61850.IedConnection_queryLogByTime(
-                conn, log_ref, start_time_ms, end_time_ms
+        if not hasattr(iec61850, "pyWrap_queryLogByTime"):
+            raise LogQueryError(
+                log_ref,
+                "log queries require the pyWrap_queryLogByTime binding helper "
+                "(rebuild wheel >= 1.6.2.1); the raw IedConnection_queryLogByTime "
+                "takes an un-wrappable bool* moreFollows out-param",
             )
 
-            if isinstance(query_result, tuple):
-                entries_list, error = query_result[0], query_result[-1]
-                if error != iec61850.IED_ERROR_OK:
-                    raise LogQueryError(log_ref, f"error {error}")
-            else:
-                entries_list = query_result
+        try:
+            entries_list, more_follows = iec61850.pyWrap_queryLogByTime(
+                conn, log_ref, start_time_ms, end_time_ms
+            )
 
             if entries_list:
                 result.entries = self._parse_journal_entries(entries_list)
                 result.entry_count = len(result.entries)
-                try:
-                    iec61850.LinkedList_destroy(entries_list)
-                except Exception as e:
-                    logger.debug("destroying journal entries list: %s", e)
+                self._destroy_journal_list(entries_list)
+            result.more_follows = bool(more_follows)
 
             return result
 
@@ -261,7 +263,14 @@ class LogClient:
                     entry = JournalEntry()
 
                     try:
-                        entry.entry_id = iec61850.MmsJournalEntry_getEntryID(data)
+                        # getEntryID returns an INTERNAL MmsValue pointer owned
+                        # by the MmsJournalEntry; _destroy_journal_list frees the
+                        # entry (and this value) after parsing, so retaining the
+                        # raw proxy would dangle. Clone it so entry_id stays a
+                        # valid, caller-owned handle (safe to pass back to
+                        # query_log_after for pagination).
+                        raw_id = iec61850.MmsJournalEntry_getEntryID(data)
+                        entry.entry_id = iec61850.MmsValue_clone(raw_id) if raw_id else None
                     except Exception as e:
                         logger.debug("reading journal entry id: %s", e)
 
@@ -306,6 +315,30 @@ class LogClient:
             logger.warning(f"Error parsing journal entries: {e}")
 
         return entries
+
+    @staticmethod
+    def _destroy_journal_list(entries_list) -> None:
+        """Deep-free a queryLog result LinkedList of MmsJournalEntry.
+
+        A plain LinkedList_destroy would free only the node structs, leaking
+        each entry's entryID MmsValue and journal-variable list. Free each
+        entry with MmsJournalEntry_destroy, then release the nodes.
+        """
+        try:
+            if hasattr(iec61850, "MmsJournalEntry_destroy") and hasattr(
+                iec61850, "LinkedList_destroyStatic"
+            ):
+                element = iec61850.LinkedList_getNext(entries_list)
+                while element:
+                    data = iec61850.LinkedList_getData(element)
+                    if data:
+                        iec61850.MmsJournalEntry_destroy(data)
+                    element = iec61850.LinkedList_getNext(element)
+                iec61850.LinkedList_destroyStatic(entries_list)
+            else:
+                iec61850.LinkedList_destroy(entries_list)
+        except Exception as e:
+            logger.debug("destroying journal entries list: %s", e)
 
     def __enter__(self) -> "LogClient":
         """Context manager entry."""

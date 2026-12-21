@@ -132,7 +132,7 @@ class GooseSubscriber:
         Set destination MAC address filter.
 
         Args:
-            mac: 6-byte MAC address
+            mac: 6-byte MAC address (bytes, bytearray, or a list of 6 ints)
 
         Raises:
             ConfigurationError: If MAC address is invalid
@@ -140,9 +140,12 @@ class GooseSubscriber:
         """
         if self._running:
             raise AlreadyStartedError("Cannot configure while running")
-        if not isinstance(mac, (bytes, bytearray)) or len(mac) != 6:
+        if not isinstance(mac, (bytes, bytearray, list, tuple)) or len(mac) != 6:
             raise ConfigurationError("dst_mac", "must be 6 bytes")
-        self._dst_mac = bytes(mac)
+        try:
+            self._dst_mac = bytes(mac)
+        except (ValueError, TypeError):
+            raise ConfigurationError("dst_mac", "must be 6 bytes 0-255")
 
     def set_listener(self, callback: Callable) -> None:
         """
@@ -155,8 +158,13 @@ class GooseSubscriber:
             callback: Callable that takes a GooseMessage argument
 
         Raises:
+            AlreadyStartedError: If subscriber is already running (the listener
+                is wired into the SWIG director at start(); setting it afterwards
+                would silently have no effect)
             ConfigurationError: If callback is not callable
         """
+        if self._running:
+            raise AlreadyStartedError("Cannot set listener while running")
         if callback is not None and not callable(callback):
             raise ConfigurationError("callback", "must be callable")
         self._listener = callback
@@ -191,7 +199,12 @@ class GooseSubscriber:
                 iec61850.GooseSubscriber_setAppId(self._subscriber, self._app_id)
 
             if self._dst_mac is not None:
-                iec61850.GooseSubscriber_setDstMac(self._subscriber, self._dst_mac)
+                # The binding wraps setDstMac as six separate byte args, not a
+                # single bytes buffer — passing bytes raises TypeError.
+                m = self._dst_mac
+                iec61850.GooseSubscriber_setDstMac(
+                    self._subscriber, m[0], m[1], m[2], m[3], m[4], m[5]
+                )
 
             # Set up the SWIG director handler for callbacks
             if self._listener and hasattr(iec61850, "GooseHandler"):
@@ -199,7 +212,15 @@ class GooseSubscriber:
                 self._goose_subscriber_py = iec61850.GooseSubscriberForPython()
                 self._goose_subscriber_py.setLibiec61850GooseSubscriber(self._subscriber)
                 self._goose_subscriber_py.setEventHandler(self._goose_handler)
-                self._goose_subscriber_py.subscribe()
+                # subscribe() returns False when a subscriber for this goCbRef is
+                # already registered; that second subscriber never fires. Surface
+                # it instead of silently swallowing the return.
+                if not self._goose_subscriber_py.subscribe():
+                    logger.warning(
+                        "A GOOSE subscriber for goCbRef '%s' is already registered; "
+                        "this subscriber will not receive callbacks.",
+                        self._go_cb_ref,
+                    )
 
             # Create receiver and add subscriber
             self._receiver = iec61850.GooseReceiver_create()

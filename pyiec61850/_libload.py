@@ -7,6 +7,7 @@ can tell the user *why* the binary did not load (wrong glibc, wrong CPython
 ABI, missing file) rather than the misleading "not found. Install with: pip
 install ..." — even when the package clearly is installed (see issue #15).
 """
+
 from __future__ import annotations
 
 import ctypes as _ctypes
@@ -48,7 +49,10 @@ def _preload() -> None:
         _os.environ["PATH"] = _package_dir + _os.pathsep + _os.environ.get("PATH", "")
         prefix, loader = "", _ctypes.WinDLL
     else:
-        prefix, loader = "libiec61850.so", _ctypes.CDLL
+        # auditwheel relocates the lib as libiec61850-<hash>.so.<ver> in
+        # pyiec61850_ng.libs/, so an exact "libiec61850.so" prefix never
+        # matched in a real wheel and the preload/diagnostics were dead code.
+        prefix, loader = "libiec61850", _ctypes.CDLL
 
     last_error: Exception | None = None
     for directory in _candidate_dirs():
@@ -60,7 +64,7 @@ def _preload() -> None:
             if _sys.platform == "win32":
                 match = fname.lower().endswith(".dll") and "iec61850" in fname.lower()
             else:
-                match = fname.startswith(prefix)
+                match = fname.startswith(prefix) and ".so" in fname
             if not match:
                 continue
             path = _os.path.join(directory, fname)
@@ -140,9 +144,7 @@ def load_error_hint() -> str:
 
     lines = [f"native libiec61850 failed to load: {cause}"]
     text = str(cause)
-    build_from_source = (
-        "or build from source: pip install --no-binary :all: pyiec61850-ng"
-    )
+    build_from_source = "or build from source: pip install --no-binary :all: pyiec61850-ng"
     if "GLIBC_" in text:
         lines.append(
             f"This wheel needs a newer glibc than this system "

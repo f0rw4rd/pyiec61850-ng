@@ -54,16 +54,40 @@ POINT_TYPES = {
     POINT_TYPE_DISCRETE_Q: ("DISCRETE_Q", "Discrete with quality flags"),
     POINT_TYPE_REAL_Q: ("REAL_Q", "Real with quality flags"),
     POINT_TYPE_STATE_Q_TIMETAG: ("STATE_Q_TIMETAG", "State with quality and timestamp"),
-    POINT_TYPE_STATE_SUPPLEMENTAL_Q_TIMETAG: ("STATE_SUPPLEMENTAL_Q_TIMETAG", "State supplemental with quality and timestamp"),
+    POINT_TYPE_STATE_SUPPLEMENTAL_Q_TIMETAG: (
+        "STATE_SUPPLEMENTAL_Q_TIMETAG",
+        "State supplemental with quality and timestamp",
+    ),
     POINT_TYPE_DISCRETE_Q_TIMETAG: ("DISCRETE_Q_TIMETAG", "Discrete with quality and timestamp"),
     POINT_TYPE_REAL_Q_TIMETAG: ("REAL_Q_TIMETAG", "Real with quality and timestamp"),
-    POINT_TYPE_STATE_Q_TIMETAG_EXTENDED: ("STATE_Q_TIMETAG_EXTENDED", "State with quality and extended timestamp (ms)"),
-    POINT_TYPE_STATE_SUPPLEMENTAL_Q_TIMETAG_EXTENDED: ("STATE_SUPPLEMENTAL_Q_TIMETAG_EXTENDED", "State supplemental with quality and extended timestamp (ms)"),
-    POINT_TYPE_DISCRETE_Q_TIMETAG_EXTENDED: ("DISCRETE_Q_TIMETAG_EXTENDED", "Discrete with quality and extended timestamp (ms)"),
-    POINT_TYPE_REAL_Q_TIMETAG_EXTENDED: ("REAL_Q_TIMETAG_EXTENDED", "Real with quality and extended timestamp (ms)"),
-    POINT_TYPE_STATE_EXTENDED: ("STATE_EXTENDED", "State with quality, extended timestamp, and COV"),
-    POINT_TYPE_STATE_SUPPLEMENTAL_EXTENDED: ("STATE_SUPPLEMENTAL_EXTENDED", "State supplemental extended"),
-    POINT_TYPE_DISCRETE_EXTENDED: ("DISCRETE_EXTENDED", "Discrete with quality, extended timestamp, and COV"),
+    POINT_TYPE_STATE_Q_TIMETAG_EXTENDED: (
+        "STATE_Q_TIMETAG_EXTENDED",
+        "State with quality and extended timestamp (ms)",
+    ),
+    POINT_TYPE_STATE_SUPPLEMENTAL_Q_TIMETAG_EXTENDED: (
+        "STATE_SUPPLEMENTAL_Q_TIMETAG_EXTENDED",
+        "State supplemental with quality and extended timestamp (ms)",
+    ),
+    POINT_TYPE_DISCRETE_Q_TIMETAG_EXTENDED: (
+        "DISCRETE_Q_TIMETAG_EXTENDED",
+        "Discrete with quality and extended timestamp (ms)",
+    ),
+    POINT_TYPE_REAL_Q_TIMETAG_EXTENDED: (
+        "REAL_Q_TIMETAG_EXTENDED",
+        "Real with quality and extended timestamp (ms)",
+    ),
+    POINT_TYPE_STATE_EXTENDED: (
+        "STATE_EXTENDED",
+        "State with quality, extended timestamp, and COV",
+    ),
+    POINT_TYPE_STATE_SUPPLEMENTAL_EXTENDED: (
+        "STATE_SUPPLEMENTAL_EXTENDED",
+        "State supplemental extended",
+    ),
+    POINT_TYPE_DISCRETE_EXTENDED: (
+        "DISCRETE_EXTENDED",
+        "Discrete with quality, extended timestamp, and COV",
+    ),
     POINT_TYPE_REAL_EXTENDED: ("REAL_EXTENDED", "Real with quality, extended timestamp, and COV"),
     POINT_TYPE_SINGLE_PROTECTION_EVENT: ("SINGLE_PROTECTION_EVENT", "Single protection event"),
     POINT_TYPE_PACKED_PROTECTION_EVENT: ("PACKED_PROTECTION_EVENT", "Packed protection events"),
@@ -170,12 +194,12 @@ REPORT_INTEGRITY_TIMEOUT = 8
 REPORT_ALL_CHANGES = 16
 
 # DS Transfer Set Conditions (DSConditions) - bitmask
-DS_CONDITIONS_INTERVAL = 1           # bit 0: Interval timeout
-DS_CONDITIONS_INTEGRITY = 2          # bit 1: Integrity timeout
-DS_CONDITIONS_CHANGE = 4             # bit 2: Object change detected
-DS_CONDITIONS_OPERATOR_REQUEST = 8   # bit 3: Operator requested
-DS_CONDITIONS_EXTERNAL_EVENT = 16    # bit 4: External event
-DS_CONDITIONS_ALL = 31               # All conditions (bits 0-4)
+DS_CONDITIONS_INTERVAL = 1  # bit 0: Interval timeout
+DS_CONDITIONS_INTEGRITY = 2  # bit 1: Integrity timeout
+DS_CONDITIONS_CHANGE = 4  # bit 2: Object change detected
+DS_CONDITIONS_OPERATOR_REQUEST = 8  # bit 3: Operator requested
+DS_CONDITIONS_EXTERNAL_EVENT = 16  # bit 4: External event
+DS_CONDITIONS_ALL = 31  # All conditions (bits 0-4)
 
 # Protection Event Flags
 PROTECTION_EVENT_GENERAL = 1
@@ -284,19 +308,22 @@ NEXT_DS_TRANSFER_SET = "Next_DSTransfer_Set"
 DS_CONDITIONS_DETECTED = "DSConditions_Detected"
 TRANSFER_SET_TIMESTAMP = "Transfer_Set_Time_Stamp"
 
-# Supported Features bitstring positions (conformance blocks)
-# Bit 0 is MSB of the first octet (0x80), matching ASN.1 BITSTRING encoding
-# and libiec61850 MmsValue_getBitStringAsInteger() output.
-SUPPORTED_FEATURES_BLOCK_1 = 0x80
-SUPPORTED_FEATURES_BLOCK_2 = 0x40
-SUPPORTED_FEATURES_BLOCK_3 = 0x20
-SUPPORTED_FEATURES_BLOCK_4 = 0x10
-SUPPORTED_FEATURES_BLOCK_5 = 0x08
-SUPPORTED_FEATURES_BLOCK_6 = 0x04
-SUPPORTED_FEATURES_BLOCK_7 = 0x02
-SUPPORTED_FEATURES_BLOCK_8 = 0x01
-# Block 9 is bit 8 (MSB of second octet in a 2-octet bitstring)
-SUPPORTED_FEATURES_BLOCK_9 = 0x8000
+# Supported Features bitstring positions (conformance blocks).
+# libiec61850's MmsValue_getBitStringAsInteger maps ASN.1 bit position N to
+# integer value (1 << N) (mms_value.c: `value += (1 << bitPos)`), so Block 1
+# (bit 0) reads as 0x01, Block 8 (bit 7) as 0x80, and Block 9 (bit 8) as 0x100.
+# The previous 0x80..0x01/0x8000 assignment was bit-reversed, so every
+# conformance block decoded mirrored and Block 9 was undetectable.
+SUPPORTED_FEATURES_BLOCK_1 = 0x01
+SUPPORTED_FEATURES_BLOCK_2 = 0x02
+SUPPORTED_FEATURES_BLOCK_3 = 0x04
+SUPPORTED_FEATURES_BLOCK_4 = 0x08
+SUPPORTED_FEATURES_BLOCK_5 = 0x10
+SUPPORTED_FEATURES_BLOCK_6 = 0x20
+SUPPORTED_FEATURES_BLOCK_7 = 0x40
+SUPPORTED_FEATURES_BLOCK_8 = 0x80
+# Block 9 is bit 8 (LSB of the second octet).
+SUPPORTED_FEATURES_BLOCK_9 = 0x100
 
 _SUPPORTED_FEATURES_BIT_MAP = [
     (SUPPORTED_FEATURES_BLOCK_1, BLOCK_1),

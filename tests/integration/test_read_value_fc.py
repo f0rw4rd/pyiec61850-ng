@@ -40,16 +40,12 @@ class TestReadValueFC(IntegrationServerCase):
         v_lower = self.client.read_value(REF_MX_FLOAT, fc="mx")
         self.assertEqual(v_upper, v_lower)
 
-    def test_invalid_fc_string_falls_back_to_st(self):
-        """An unrecognised FC string like 'ZZ' silently falls back to
-        FC_ST via getattr default. This is a characterisation test — the
-        silent fallback is arguably a bug, but we pin the current
-        behaviour so any change is intentional."""
-        # Should not raise — falls back to ST.
-        value = self.client.read_value(REF_ST_BOOL, fc="ZZ")
-        # Compare with explicit ST read.
-        value_st = self.client.read_value(REF_ST_BOOL, fc="ST")
-        self.assertEqual(value, value_st)
+    def test_invalid_fc_string_raises(self):
+        """An unrecognised FC string must raise ValueError rather than silently
+        falling back to FC_ST (which would read the wrong constraint and blame
+        the reference)."""
+        with self.assertRaises(ValueError):
+            self.client.read_value(REF_ST_BOOL, fc="ZZ")
 
     def test_wrong_fc_does_not_raise_on_basic_io_server(self):
         """Characterisation: reading an MX attribute under the wrong FC (ST)

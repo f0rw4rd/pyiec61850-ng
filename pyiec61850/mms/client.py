@@ -117,7 +117,12 @@ def _resolve_reference_fc(reference: str, fc: Any) -> tuple:
     if fc is None:
         fc = iec61850.IEC61850_FC_ST
     elif isinstance(fc, str):
-        fc = getattr(iec61850, f"IEC61850_FC_{fc.upper()}", iec61850.IEC61850_FC_ST)
+        fc_attr = f"IEC61850_FC_{fc.upper()}"
+        # A typo'd/invalid FC must not silently resolve to ST — that reads or
+        # writes the wrong functional constraint and blames the reference.
+        if not hasattr(iec61850, fc_attr):
+            raise ValueError(f"Unknown functional constraint '{fc}'")
+        fc = getattr(iec61850, fc_attr)
     return reference, fc
 
 
@@ -528,11 +533,21 @@ class MMSClient:
             value, error, ok = unpack_result(result)
 
             if not ok:
-                return []  # Data objects may not exist
+                # A genuine transport failure (lost association, timeout) must
+                # not masquerade as "this node has no data objects" — that
+                # silently truncates model discovery. Only benign "not found"
+                # style errors map to an empty list.
+                if self._is_fatal_directory_error(error):
+                    raise MMSError(f"Failed to get data objects: {self._get_error_string(error)}")
+                return []
 
             with LinkedListGuard(value) as guard:
                 return list(guard)
 
+        except NotConnectedError:
+            raise
+        except MMSError:
+            raise
         except Exception as e:
             logger.debug(f"Failed to get data objects for {reference}: {e}")
             return []
@@ -558,14 +573,37 @@ class MMSClient:
             value, error, ok = unpack_result(result)
 
             if not ok:
+                if self._is_fatal_directory_error(error):
+                    raise MMSError(
+                        f"Failed to get data attributes: {self._get_error_string(error)}"
+                    )
                 return []
 
             with LinkedListGuard(value) as guard:
                 return list(guard)
 
+        except NotConnectedError:
+            raise
+        except MMSError:
+            raise
         except Exception as e:
             logger.debug(f"Failed to get attributes for {reference}: {e}")
             return []
+
+    @staticmethod
+    def _is_fatal_directory_error(error: Any) -> bool:
+        """True for transport-level errors that must not be masked as 'empty'."""
+        fatal = set()
+        for name in (
+            "IED_ERROR_NOT_CONNECTED",
+            "IED_ERROR_CONNECTION_LOST",
+            "IED_ERROR_CONNECTION_REJECTED",
+            "IED_ERROR_TIMEOUT",
+        ):
+            code = getattr(iec61850, name, None)
+            if code is not None:
+                fatal.add(code)
+        return error in fatal
 
     # =========================================================================
     # Variable Operations
@@ -778,7 +816,7 @@ class MMSClient:
 
         mms_conn = iec61850.IedConnection_getMmsConnection(self._connection)
         if not mms_conn:
-            raise MMSError("IedConnection has no MmsConnection")
+            raise FileTransferError("IedConnection has no MmsConnection")
 
         import os
 
@@ -896,8 +934,17 @@ class MMSClient:
             if isinstance(value, bool):
                 return iec61850.MmsValue_newBoolean(value)
             elif isinstance(value, int):
-                return iec61850.MmsValue_newIntegerFromInt32(value)
+                # newIntegerFromInt32 raises OverflowError for values outside
+                # +/-2^31 (a UTC-ms timestamp, a 64-bit counter), so an Int64
+                # target could never be written. Pick the width that fits.
+                if -(2**31) <= value < 2**31:
+                    return iec61850.MmsValue_newIntegerFromInt32(value)
+                return iec61850.MmsValue_newIntegerFromInt64(value)
             elif isinstance(value, float):
+                # MmsValue_newFloat truncates to 32-bit; use the lossless
+                # double constructor for FLOAT64 attributes.
+                if hasattr(iec61850, "MmsValue_newDouble"):
+                    return iec61850.MmsValue_newDouble(value)
                 return iec61850.MmsValue_newFloat(value)
             elif isinstance(value, str):
                 return iec61850.MmsValue_newVisibleString(value)

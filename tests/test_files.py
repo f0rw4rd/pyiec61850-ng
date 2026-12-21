@@ -177,10 +177,11 @@ class TestFileClient(unittest.TestCase):
                     fc.delete_file("test.log")
 
     def test_rename_file_success(self):
+        # rename now routes through the real MMS layer (MmsConnection_fileRename)
+        # since IedConnection_renameFile does not exist in the binding.
         with patch("pyiec61850.mms.files._HAS_IEC61850", True):
             with patch("pyiec61850.mms.files.iec61850") as mock_iec:
-                mock_iec.IED_ERROR_OK = 0
-                mock_iec.IedConnection_renameFile.return_value = 0
+                mock_iec.MmsError_getValue.return_value = 0
 
                 from pyiec61850.mms.files import FileClient
 
@@ -188,12 +189,12 @@ class TestFileClient(unittest.TestCase):
                 fc = FileClient(client)
                 result = fc.rename_file("old.log", "new.log")
                 self.assertTrue(result)
+                mock_iec.MmsConnection_fileRename.assert_called_once()
 
     def test_rename_file_error(self):
         with patch("pyiec61850.mms.files._HAS_IEC61850", True):
             with patch("pyiec61850.mms.files.iec61850") as mock_iec:
-                mock_iec.IED_ERROR_OK = 0
-                mock_iec.IedConnection_renameFile.return_value = 3
+                mock_iec.MmsError_getValue.return_value = 3  # non-zero MMS error
 
                 from pyiec61850.mms.files import FileClient, FileError
 
@@ -274,8 +275,14 @@ class TestFileClientCrashPaths(unittest.TestCase):
                 files = fc.list_files("/")
                 self.assertEqual(files, [])
 
-    def test_list_files_linked_list_destroy_exception(self):
-        """If LinkedList_destroy throws, list_files must still return results."""
+    def test_list_files_deep_free_exception(self):
+        """If the deep free throws, list_files must still return results.
+
+        Updated for the list_files leak fix: the wrapper now deep-frees each
+        FileDirectoryEntry (FileDirectoryEntry_destroy) and then frees the node
+        structure with LinkedList_destroyStatic, instead of the shallow
+        LinkedList_destroy that leaked every entry's fileName.
+        """
         with patch("pyiec61850.mms.files._HAS_IEC61850", True):
             with patch("pyiec61850.mms.files.iec61850") as mock_iec:
                 mock_iec.IED_ERROR_OK = 0
@@ -287,7 +294,7 @@ class TestFileClientCrashPaths(unittest.TestCase):
                 mock_iec.FileDirectoryEntry_getFileName.return_value = "test.log"
                 mock_iec.FileDirectoryEntry_getFileSize.return_value = 50
                 mock_iec.FileDirectoryEntry_getLastModified.return_value = 0
-                mock_iec.LinkedList_destroy.side_effect = RuntimeError("destroy failed")
+                mock_iec.FileDirectoryEntry_destroy.side_effect = RuntimeError("destroy failed")
 
                 from pyiec61850.mms.files import FileClient
 
@@ -295,6 +302,32 @@ class TestFileClientCrashPaths(unittest.TestCase):
                 fc = FileClient(client)
                 files = fc.list_files("/")
                 self.assertEqual(len(files), 1)
+
+    def test_list_files_deep_frees_entries(self):
+        """list_files must FileDirectoryEntry_destroy each entry then destroyStatic the list."""
+        with patch("pyiec61850.mms.files._HAS_IEC61850", True):
+            with patch("pyiec61850.mms.files.iec61850") as mock_iec:
+                mock_iec.IED_ERROR_OK = 0
+                mock_list = Mock()
+                mock_iec.IedConnection_getFileDirectory.return_value = (mock_list, 0)
+                mock_elem = Mock()
+                mock_data = Mock()
+                mock_iec.LinkedList_getNext.side_effect = [mock_elem, None]
+                mock_iec.LinkedList_getData.return_value = mock_data
+                mock_iec.FileDirectoryEntry_getFileName.return_value = "test.log"
+                mock_iec.FileDirectoryEntry_getFileSize.return_value = 50
+                mock_iec.FileDirectoryEntry_getLastModified.return_value = 0
+
+                from pyiec61850.mms.files import FileClient
+
+                client = self._make_mock_mms_client()
+                fc = FileClient(client)
+                fc.list_files("/")
+
+                mock_iec.FileDirectoryEntry_destroy.assert_called_once_with(mock_data)
+                mock_iec.LinkedList_destroyStatic.assert_called_once_with(mock_list)
+                # The shallow LinkedList_destroy must NOT be used (it leaks entries).
+                mock_iec.LinkedList_destroy.assert_not_called()
 
     def test_download_file_null_mms_connection(self):
         """download_file with NULL MMS connection must raise FileError."""
@@ -309,29 +342,44 @@ class TestFileClientCrashPaths(unittest.TestCase):
                 with self.assertRaises(FileError):
                     fc.download_file("test.log")
 
-    def test_download_file_open_returns_negative(self):
-        """download_file with negative FRSM ID must raise FileNotFoundError."""
+    def test_download_file_failure_raises(self):
+        """download_file: MmsConnection_downloadFile returning False must raise FileError.
+
+        Updated for the download_file rewrite: the wrapper now uses the C helper
+        MmsConnection_downloadFile (open/read/close in C) instead of the wrong-arity
+        MmsConnection_fileOpen/fileClose calls that always raised TypeError.
+        """
         with patch("pyiec61850.mms.files._HAS_IEC61850", True):
             with patch("pyiec61850.mms.files.iec61850") as mock_iec:
-                mock_mms_conn = Mock()
-                mock_iec.IedConnection_getMmsConnection.return_value = mock_mms_conn
-                mock_iec.MmsConnection_fileOpen.return_value = (-1,)
+                mock_iec.IedConnection_getMmsConnection.return_value = Mock()
+                mock_iec.MmsError_create.return_value = Mock()
+                mock_iec.MmsConnection_downloadFile.return_value = False
 
-                from pyiec61850.mms.files import FileClient
-                from pyiec61850.mms.files import FileNotFoundError as FNF
+                from pyiec61850.mms.files import FileClient, FileError
 
                 client = self._make_mock_mms_client()
                 fc = FileClient(client)
-                with self.assertRaises(FNF):
+                with self.assertRaises(FileError):
                     fc.download_file("nonexistent.log")
 
-    def test_download_file_open_success(self):
-        """download_file with valid FRSM ID returns bytes (empty due to missing callback)."""
+    def test_download_file_success_returns_bytes(self):
+        """download_file: on success returns the downloaded file's bytes.
+
+        The C helper writes the file at the local path the wrapper passes in and
+        returns True; the fake side_effect emulates that so we can assert the
+        wrapper reads the bytes back.
+        """
         with patch("pyiec61850.mms.files._HAS_IEC61850", True):
             with patch("pyiec61850.mms.files.iec61850") as mock_iec:
-                mock_mms_conn = Mock()
-                mock_iec.IedConnection_getMmsConnection.return_value = mock_mms_conn
-                mock_iec.MmsConnection_fileOpen.return_value = (5, 0)
+                mock_iec.IedConnection_getMmsConnection.return_value = Mock()
+                mock_iec.MmsError_create.return_value = Mock()
+
+                def fake_download(mms_conn, err, remote, local):
+                    with open(local, "wb") as fh:
+                        fh.write(b"hello-world")
+                    return True
+
+                mock_iec.MmsConnection_downloadFile.side_effect = fake_download
 
                 from pyiec61850.mms.files import FileClient
 
@@ -339,24 +387,42 @@ class TestFileClientCrashPaths(unittest.TestCase):
                 fc = FileClient(client)
                 data = fc.download_file("test.log")
 
-                self.assertEqual(data, b"")
-                mock_iec.MmsConnection_fileClose.assert_called()
+                self.assertEqual(data, b"hello-world")
 
-    def test_download_file_close_exception_no_crash(self):
-        """If fileClose throws during finally, download_file must not crash."""
+    def test_download_file_exceeds_max_size(self):
+        """download_file: a file larger than max_size must raise FileError."""
         with patch("pyiec61850.mms.files._HAS_IEC61850", True):
             with patch("pyiec61850.mms.files.iec61850") as mock_iec:
-                mock_mms_conn = Mock()
-                mock_iec.IedConnection_getMmsConnection.return_value = mock_mms_conn
-                mock_iec.MmsConnection_fileOpen.return_value = (5, 0)
-                mock_iec.MmsConnection_fileClose.side_effect = RuntimeError("close failed")
+                mock_iec.IedConnection_getMmsConnection.return_value = Mock()
+                mock_iec.MmsError_create.return_value = Mock()
 
-                from pyiec61850.mms.files import FileClient
+                def fake_download(mms_conn, err, remote, local):
+                    with open(local, "wb") as fh:
+                        fh.write(b"0123456789")
+                    return True
+
+                mock_iec.MmsConnection_downloadFile.side_effect = fake_download
+
+                from pyiec61850.mms.files import FileClient, FileError
 
                 client = self._make_mock_mms_client()
                 fc = FileClient(client)
-                data = fc.download_file("test.log")  # Must not crash
-                self.assertEqual(data, b"")
+                with self.assertRaises(FileError):
+                    fc.download_file("test.log", max_size=5)
+
+    def test_download_file_no_api_available(self):
+        """download_file without MmsConnection_downloadFile must raise FileError."""
+        with patch("pyiec61850.mms.files._HAS_IEC61850", True):
+            with patch("pyiec61850.mms.files.iec61850") as mock_iec:
+                mock_iec.IedConnection_getMmsConnection.return_value = Mock()
+                del mock_iec.MmsConnection_downloadFile
+
+                from pyiec61850.mms.files import FileClient, FileError
+
+                client = self._make_mock_mms_client()
+                fc = FileClient(client)
+                with self.assertRaises(FileError):
+                    fc.download_file("test.log")
 
     def test_delete_file_tuple_error(self):
         """delete_file with tuple error return must be handled."""

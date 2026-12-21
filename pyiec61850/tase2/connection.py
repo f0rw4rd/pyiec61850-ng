@@ -90,6 +90,14 @@ class MmsConnectionWrapper:
         self._state_callbacks: List[Callable] = []
         self._state_monitor_thread: Optional[threading.Thread] = None
         self._state_monitor_stop = threading.Event()
+        # Serializes the monitor thread's native getState() against _cleanup's
+        # IedConnection_destroy so the daemon loop cannot dereference a freed
+        # handle if the stop-join times out.
+        self._conn_lock = threading.Lock()
+
+        # InformationReport handler/subscriber (created lazily on install)
+        self._info_report_handler = None
+        self._info_report_subscriber = None
 
     @property
     def state(self) -> int:
@@ -116,7 +124,11 @@ class MmsConnectionWrapper:
 
     def _fire_state_callbacks(self, old_state: int, new_state: int) -> None:
         """Fire all registered state callbacks."""
-        for cb in self._state_callbacks:
+        # Snapshot the list: this runs on the monitor thread while the app
+        # thread may register/unregister callbacks; iterating the live list
+        # could raise "list changed size during iteration" and silently drop
+        # the notification.
+        for cb in list(self._state_callbacks):
             try:
                 cb(old_state, new_state)
             except Exception as e:
@@ -143,14 +155,18 @@ class MmsConnectionWrapper:
         """Poll IedConnection_getState() to detect connection loss."""
         while not self._state_monitor_stop.is_set():
             try:
-                if self._connection and self._state == STATE_CONNECTED:
-                    ied_state = iec61850.IedConnection_getState(self._connection)
-                    # IED_STATE_CONNECTED = 1 in libiec61850
-                    if ied_state != getattr(iec61850, "IED_STATE_CONNECTED", 1):
-                        old_state = self._state
-                        self._state = STATE_DISCONNECTED
-                        logger.warning(f"Connection lost to {self._host}:{self._port}")
-                        self._fire_state_callbacks(old_state, STATE_DISCONNECTED)
+                # Hold the lock across the native call so _cleanup cannot free
+                # the handle mid-getState (the lock, not a stop re-check, is
+                # what makes this safe if the stop-join times out).
+                with self._conn_lock:
+                    if self._connection and self._state == STATE_CONNECTED:
+                        ied_state = iec61850.IedConnection_getState(self._connection)
+                        # IED_STATE_CONNECTED = 1 in libiec61850
+                        if ied_state != getattr(iec61850, "IED_STATE_CONNECTED", 1):
+                            old_state = self._state
+                            self._state = STATE_DISCONNECTED
+                            logger.warning(f"Connection lost to {self._host}:{self._port}")
+                            self._fire_state_callbacks(old_state, STATE_DISCONNECTED)
             except Exception as e:
                 logger.warning(f"State monitor check failed: {e}")
             self._state_monitor_stop.wait(STATE_CHECK_INTERVAL)
@@ -206,7 +222,11 @@ class MmsConnectionWrapper:
             ConnectionFailedError: If connection fails
             ConnectionTimeoutError: If connection times out
         """
-        if self.is_connected:
+        # Tear down any lingering handle first. After a link loss the monitor
+        # sets state=DISCONNECTED while _connection is still a live handle, so
+        # is_connected is False yet the old IedConnection (and its monitor
+        # thread) must still be destroyed before creating a new one.
+        if self._connection is not None or self._state != STATE_DISCONNECTED:
             self.disconnect()
 
         self._host = host
@@ -309,7 +329,10 @@ class MmsConnectionWrapper:
 
     def disconnect(self) -> None:
         """Disconnect from server."""
-        if self._state == STATE_DISCONNECTED:
+        # Only a truly idle wrapper (no live handle) is a no-op. After a link
+        # loss the state is DISCONNECTED but _connection is still allocated and
+        # must be destroyed, and the monitor thread stopped.
+        if self._state == STATE_DISCONNECTED and self._connection is None:
             return
 
         self._stop_state_monitor()
@@ -326,14 +349,22 @@ class MmsConnectionWrapper:
 
     def _cleanup(self) -> None:
         """Clean up connection resources."""
-        if self._connection:
-            try:
-                iec61850.IedConnection_destroy(self._connection)
-            except Exception as e:
-                logger.warning(f"Error destroying connection: {e}")
-        self._connection = None
-        self._mms_connection = None
-        self._state = STATE_DISCONNECTED
+        # Remove the native InformationReport handler while the connection is
+        # still valid, so destroying it (and later GC-freeing the C++ director)
+        # can't leave a callback dispatching into freed memory.
+        if self._info_report_subscriber is not None:
+            self.uninstall_information_report_handler()
+        # Destroy under the lock so a still-running monitor thread (e.g. the
+        # stop-join timed out) cannot be mid-getState on this handle.
+        with self._conn_lock:
+            if self._connection:
+                try:
+                    iec61850.IedConnection_destroy(self._connection)
+                except Exception as e:
+                    logger.warning(f"Error destroying connection: {e}")
+            self._connection = None
+            self._mms_connection = None
+            self._state = STATE_DISCONNECTED
 
     def _get_error_string(self, error: int) -> str:
         """Get human-readable error string."""
@@ -509,7 +540,12 @@ class MmsConnectionWrapper:
 
             values = []
             if data_set:
-                # Get number of members and values ONCE (fixed bug)
+                # readDataSetValues with a NULL updateSet allocates a new
+                # caller-owned ClientDataSet each call; it must be destroyed or
+                # it leaks on every read (the main polling path). The member
+                # MmsValues it exposes are internal references into that
+                # container, so clone them before destroying it — the returned
+                # clones are caller-owned and freed by the client layer.
                 try:
                     count = iec61850.ClientDataSet_getDataSetSize(data_set)
 
@@ -525,9 +561,14 @@ class MmsConnectionWrapper:
                         for i in range(count):
                             member = iec61850.MmsValue_getElement(all_values, i)
                             if member:
-                                values.append(member)
+                                values.append(iec61850.MmsValue_clone(member))
                 except Exception as e:
                     raise TASE2Error(f"Error extracting data set values: {e}")
+                finally:
+                    try:
+                        iec61850.ClientDataSet_destroy(data_set)
+                    except Exception as e:
+                        logger.debug("destroying client data set: %s", e)
 
             return values
 
@@ -581,8 +622,14 @@ class MmsConnectionWrapper:
                     raise TASE2Error(f"Read of {domain}/{variable} returned no value")
                 return mms_value
             finally:
-                if hasattr(iec61850, "MmsError_destroy"):
-                    iec61850.MmsError_destroy(mms_error)
+                # The binding exports the typo'd name MmsErrror_destroy (3 r's);
+                # guarding on the 2-r name skipped every free and leaked the
+                # MmsError on this (hot) path.
+                _destroy = getattr(iec61850, "MmsErrror_destroy", None) or getattr(
+                    iec61850, "MmsError_destroy", None
+                )
+                if _destroy is not None:
+                    _destroy(mms_error)
 
         except NotConnectedError:
             raise
@@ -610,7 +657,12 @@ class MmsConnectionWrapper:
             if isinstance(value, bool):
                 return iec61850.MmsValue_newBoolean(value)
             elif isinstance(value, int):
-                return iec61850.MmsValue_newIntegerFromInt32(value)
+                # newIntegerFromInt32 raises OverflowError for |value| >= 2^31,
+                # so a 64-bit setpoint/counter could never be written; pick the
+                # width that fits.
+                if -(2**31) <= value < 2**31:
+                    return iec61850.MmsValue_newIntegerFromInt32(value)
+                return iec61850.MmsValue_newIntegerFromInt64(value)
             elif isinstance(value, float):
                 return iec61850.MmsValue_newFloat(value)
             elif isinstance(value, str):
@@ -662,8 +714,14 @@ class MmsConnectionWrapper:
                     )
                 return True
             finally:
-                if hasattr(iec61850, "MmsError_destroy"):
-                    iec61850.MmsError_destroy(mms_error)
+                # The binding exports the typo'd name MmsErrror_destroy (3 r's);
+                # guarding on the 2-r name skipped every free and leaked the
+                # MmsError on this (hot) path.
+                _destroy = getattr(iec61850, "MmsErrror_destroy", None) or getattr(
+                    iec61850, "MmsError_destroy", None
+                )
+                if _destroy is not None:
+                    _destroy(mms_error)
 
         except NotConnectedError:
             raise
@@ -821,8 +879,14 @@ class MmsConnectionWrapper:
             finally:
                 if identity is not None and hasattr(iec61850, "MmsServerIdentity_destroy"):
                     iec61850.MmsServerIdentity_destroy(identity)
-                if hasattr(iec61850, "MmsError_destroy"):
-                    iec61850.MmsError_destroy(mms_error)
+                # The binding exports the typo'd name MmsErrror_destroy (3 r's);
+                # guarding on the 2-r name skipped every free and leaked the
+                # MmsError on this (hot) path.
+                _destroy = getattr(iec61850, "MmsErrror_destroy", None) or getattr(
+                    iec61850, "MmsError_destroy", None
+                )
+                if _destroy is not None:
+                    _destroy(mms_error)
 
         except NotConnectedError:
             raise
@@ -1133,7 +1197,23 @@ class MmsConnectionWrapper:
             return False
 
     def uninstall_information_report_handler(self) -> None:
-        """Uninstall the MMS InformationReport handler."""
+        """Uninstall the MMS InformationReport handler.
+
+        The native C callback must be removed BEFORE the Python director
+        objects are dropped: SWIG frees the C++ subscriber/handler when the
+        last Python reference goes away, but the native handler (and the global
+        subscriber-registry entry it dispatches through) would still point at
+        that freed object — the next report from the server would then call
+        trigger() on freed memory (use-after-free). Null the native handler
+        first, then release the Python refs.
+        """
+        if self._info_report_subscriber is not None and self._connection is not None:
+            try:
+                mms_conn = iec61850.IedConnection_getMmsConnection(self._connection)
+                if mms_conn and hasattr(iec61850, "MmsConnection_setInformationReportHandler"):
+                    iec61850.MmsConnection_setInformationReportHandler(mms_conn, None, None)
+            except Exception as e:
+                logger.debug("clearing native InformationReport handler: %s", e)
         self._info_report_handler = None
         self._info_report_subscriber = None
         logger.info("InformationReport handler uninstalled")
@@ -1195,6 +1275,7 @@ class _PyInfoReportHandler(_InfoReportHandlerBase):
 
         from .types import PointValue, TransferReport
 
+        mms_value = None
         try:
             domain = self.getDomainName() if hasattr(self, "getDomainName") else ""
             ts_name = self.getVariableListName() if hasattr(self, "getVariableListName") else ""
@@ -1235,6 +1316,16 @@ class _PyInfoReportHandler(_InfoReportHandlerBase):
 
         except Exception as e:
             logger.warning(f"InformationReport handler error: {e}")
+        finally:
+            # libiec61850 transfers ownership of the report MmsValue to the
+            # handler ("report handler is responsible to delete the MmsValue")
+            # and detaches it from the parent so nothing else frees it. Without
+            # this delete every received report leaks a full structured value.
+            if mms_value is not None and _HAS_IEC61850:
+                try:
+                    iec61850.MmsValue_delete(mms_value)
+                except Exception as e:
+                    logger.debug("deleting InformationReport mms value: %s", e)
 
     def _extract_value(self, mms_value):
         """Extract a Python value from an MmsValue element."""

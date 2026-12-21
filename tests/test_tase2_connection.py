@@ -597,10 +597,15 @@ class TestReadDataSetValues(_WrapperTestBase):
         all_values = object()
         self.iec.ClientDataSet_getValues.return_value = all_values
         self.iec.MmsValue_getElement.side_effect = lambda av, i: f"m{i}"
+        # Members are cloned (independent of the dataset) before the dataset is
+        # destroyed; identity clone keeps the assertion readable.
+        self.iec.MmsValue_clone.side_effect = lambda m: m
 
         w = self._connected_wrapper()
         vals = w.read_data_set_values("ICC1", "DS1")
         self.assertEqual(vals, ["m0", "m1", "m2"])
+        # The caller-owned ClientDataSet must be destroyed (was leaked).
+        self.iec.ClientDataSet_destroy.assert_called_once_with(data_set)
 
     def test_error_tuple(self):
         from pyiec61850.tase2.exceptions import TASE2Error
@@ -1107,6 +1112,22 @@ class TestInformationReportHandler(_WrapperTestBase):
         w._info_report_subscriber = object()
         w.uninstall_information_report_handler()
         self.assertIsNone(w._info_report_handler)
+        self.assertIsNone(w._info_report_subscriber)
+
+    def test_uninstall_clears_native_handler_first(self):
+        """Uninstall must NULL the native handler while the connection is live,
+        so a later report can't dispatch into the freed C++ director (UAF)."""
+        w = self._connected_wrapper()
+        w._info_report_handler = object()
+        w._info_report_subscriber = object()
+        mms_conn = object()
+        self.iec.IedConnection_getMmsConnection.return_value = mms_conn
+
+        w.uninstall_information_report_handler()
+
+        self.iec.MmsConnection_setInformationReportHandler.assert_called_once_with(
+            mms_conn, None, None
+        )
         self.assertIsNone(w._info_report_subscriber)
 
 

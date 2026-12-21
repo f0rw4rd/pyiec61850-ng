@@ -104,6 +104,10 @@ class SVSubscriber:
         """
         Set APPID filter for received SV streams.
 
+        Required, not optional: libiec61850 matches the APPID exactly, so a
+        subscriber with no APPID set (or 0) rejects every standard SV stream
+        (standard streams use 0x4000). start() raises if this was never called.
+
         Args:
             app_id: Application identifier (0-65535)
 
@@ -158,8 +162,13 @@ class SVSubscriber:
             callback: Callable that takes an SVMessage argument
 
         Raises:
+            AlreadyStartedError: If subscriber is already running (the listener
+                is wired into the SWIG director at start(); setting it afterwards
+                would silently have no effect)
             ConfigurationError: If callback is not callable
         """
+        if self._running:
+            raise AlreadyStartedError("Cannot set listener while running")
         if callback is not None and not callable(callback):
             raise ConfigurationError("callback", "must be callable")
         self._listener = callback
@@ -179,10 +188,36 @@ class SVSubscriber:
         if self._running:
             raise AlreadyStartedError()
 
+        # APPID is an exact-match filter in libiec61850, not optional: leaving
+        # it unset (previously defaulted to 0) silently rejects every standard
+        # SV stream (which use 0x4000). Require the caller to set it.
+        if self._app_id is None:
+            raise SubscriptionError(
+                "APPID is required (an exact-match filter): call set_app_id() "
+                "before start() — e.g. set_app_id(0x4000) for standard streams"
+            )
+
         try:
-            # Create the subscriber (optional dst-MAC + APPID filter).
-            app = self._app_id if self._app_id is not None else 0
-            self._subscriber = iec61850.SVSubscriber_create(self._dst_mac, app)
+            # SVSubscriber_create's ethAddr is a uint8_t* with no SWIG typemap,
+            # so a Python bytes cannot be passed directly (raises TypeError).
+            # When a MAC filter is set, use the SVSubscriber_createWithDstMac
+            # helper (six byte args), mirroring GOOSE setDstMac; otherwise pass
+            # None (APPID-only filtering).
+            if self._dst_mac is not None and hasattr(iec61850, "SVSubscriber_createWithDstMac"):
+                m = bytes(self._dst_mac)
+                if len(m) != 6:
+                    raise SubscriptionError("dst_mac must be exactly 6 bytes")
+                self._subscriber = iec61850.SVSubscriber_createWithDstMac(
+                    m[0], m[1], m[2], m[3], m[4], m[5], self._app_id
+                )
+            else:
+                if self._dst_mac is not None:
+                    logger.warning(
+                        "Per-MAC SV filtering requires the SVSubscriber_createWithDstMac "
+                        "binding (rebuild wheel); the dst_mac filter is ignored "
+                        "(APPID filtering still applies)."
+                    )
+                self._subscriber = iec61850.SVSubscriber_create(None, self._app_id)
             if not self._subscriber:
                 raise SubscriptionError("Failed to create SVSubscriber")
 

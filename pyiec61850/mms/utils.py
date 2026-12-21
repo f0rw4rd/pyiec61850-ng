@@ -200,11 +200,18 @@ def safe_mms_error_destroy(mms_error: Any) -> None:
         return
 
     try:
-        # CORRECT spelling: MmsError_destroy (2 r's)
-        if hasattr(iec61850, "MmsError_destroy"):
-            iec61850.MmsError_destroy(mms_error)
+        # The SWIG binding exports the (upstream-typo'd) name MmsErrror_destroy
+        # with three r's; MmsError_destroy does not exist, so guarding on the
+        # two-r name silently skipped every free and leaked the malloc'd
+        # MmsError. Prefer the real symbol, keep the two-r name as a fallback in
+        # case a future binding corrects the spelling.
+        destroy = getattr(iec61850, "MmsErrror_destroy", None) or getattr(
+            iec61850, "MmsError_destroy", None
+        )
+        if destroy is not None:
+            destroy(mms_error)
     except Exception as e:
-        logger.debug(f"MmsError_destroy error: {e}")
+        logger.debug(f"MmsError destroy error: {e}")
 
 
 # =============================================================================
@@ -589,9 +596,19 @@ def mms_value_to_python(mms_value: Any) -> Union[bool, int, float, str, bytes, l
         return int(iec61850.MmsValue_toInt64(mms_value))
 
     elif mms_type == type_unsigned:
+        # toUint32 truncates a >32-bit unsigned (e.g. an INT64U/BCR counter) to
+        # its low 32 bits. toInt64 carries the full width without
+        # sign-extending an unsigned value, so use it.
+        if hasattr(iec61850, "MmsValue_toInt64"):
+            return int(iec61850.MmsValue_toInt64(mms_value))
         return int(iec61850.MmsValue_toUint32(mms_value))
 
     elif mms_type == type_float:
+        # MMS_FLOAT covers both 32- and 64-bit encodings. MmsValue_toFloat casts
+        # a 64-bit value through C float, silently dropping ~9 significant
+        # digits; MmsValue_toDouble is lossless for both widths.
+        if hasattr(iec61850, "MmsValue_toDouble"):
+            return float(iec61850.MmsValue_toDouble(mms_value))
         return float(iec61850.MmsValue_toFloat(mms_value))
 
     elif mms_type in (type_visible_string, type_string):

@@ -41,8 +41,34 @@ from .exceptions import (
     MMSError,
     NotConnectedError,
 )
+from .utils import safe_mms_value_delete
 
 logger = logging.getLogger(__name__)
+
+
+def _appl_error_fields(last_error: Any) -> tuple:
+    """Extract (error, add_cause) ints from a LastApplError result.
+
+    ControlObjectClient_getLastApplError returns a ``LastApplError`` SWIG proxy
+    object (fields ``.error``/``.addCause``/``.ctlNum``), not a bare int. Guard
+    with getattr so a plain int or None (older bindings / read failures) still
+    works — ``getattr(1, "error", 1)`` yields the int unchanged.
+    """
+    if last_error is None:
+        return None, None
+    error = getattr(last_error, "error", last_error)
+    add_cause = getattr(last_error, "addCause", None)
+    return error, add_cause
+
+
+def _format_appl_error(last_error: Any) -> str:
+    """Human-readable reason string from a LastApplError result."""
+    error, add_cause = _appl_error_fields(last_error)
+    if error is None:
+        return "server rejected"
+    if add_cause:
+        return f"server rejected (error {error}, addCause {add_cause})"
+    return f"server rejected (error {error})"
 
 
 class ControlError(MMSError):
@@ -208,12 +234,12 @@ class ControlClient:
             result = iec61850.ControlObjectClient_select(control)
 
             if not result:
-                last_error = 0
+                last_error = None
                 try:
                     last_error = iec61850.ControlObjectClient_getLastApplError(control)
                 except Exception as e:
                     logger.debug("reading last appl error after select: %s", e)
-                raise SelectError(object_ref, f"server rejected (error {last_error})")
+                raise SelectError(object_ref, _format_appl_error(last_error))
 
             logger.info(f"Selected control object: {object_ref}")
             return True
@@ -240,6 +266,7 @@ class ControlClient:
             NotConnectedError: If not connected
             SelectError: If selection fails
         """
+        mms_value = None
         try:
             control = self._get_or_create_control(object_ref)
             mms_value = self._create_ctl_value(value)
@@ -260,6 +287,12 @@ class ControlClient:
             raise
         except Exception as e:
             raise SelectError(object_ref, str(e))
+        finally:
+            # ControlObjectClient_selectWithValue does NOT take ownership of the
+            # MmsValue; delete the one we created on every path (success,
+            # rejection, exception) to avoid leaking it.
+            if mms_value is not None:
+                safe_mms_value_delete(mms_value)
 
     def operate(self, object_ref: str, value: Any) -> bool:
         """
@@ -279,6 +312,7 @@ class ControlClient:
             NotConnectedError: If not connected
             OperateError: If operation fails
         """
+        mms_value = None
         try:
             control = self._get_or_create_control(object_ref)
             mms_value = self._create_ctl_value(value)
@@ -288,12 +322,12 @@ class ControlClient:
             result = iec61850.ControlObjectClient_operate(control, mms_value, 0)
 
             if not result:
-                last_error = 0
+                last_error = None
                 try:
                     last_error = iec61850.ControlObjectClient_getLastApplError(control)
                 except Exception as e:
                     logger.debug("reading last appl error after operate: %s", e)
-                raise OperateError(object_ref, f"server rejected (error {last_error})")
+                raise OperateError(object_ref, _format_appl_error(last_error))
 
             logger.info(f"Operated: {object_ref} = {value}")
             return True
@@ -304,6 +338,11 @@ class ControlClient:
             raise
         except Exception as e:
             raise OperateError(object_ref, str(e))
+        finally:
+            # ControlObjectClient_operate does NOT take ownership of the
+            # MmsValue; delete the one we created on every path.
+            if mms_value is not None:
+                safe_mms_value_delete(mms_value)
 
     def direct_operate(self, object_ref: str, value: Any) -> bool:
         """
@@ -325,11 +364,30 @@ class ControlClient:
         try:
             control = self._get_or_create_control(object_ref)
 
-            # Set control model to direct
-            if hasattr(iec61850, "ControlObjectClient_setControlModel"):
+            # Force the direct-operate model for this call, but restore the
+            # object's previous model afterward: the ControlObjectClient is
+            # cached per-ref, so permanently switching it to DIRECT_NORMAL made
+            # a later select() on the same ref fail (SBO can't run against a
+            # direct-model object).
+            prev_model = None
+            has_get = hasattr(iec61850, "ControlObjectClient_getControlModel")
+            has_set = hasattr(iec61850, "ControlObjectClient_setControlModel")
+            if has_get:
+                try:
+                    prev_model = iec61850.ControlObjectClient_getControlModel(control)
+                except Exception as e:
+                    logger.debug("could not read control model: %s", e)
+            if has_set:
                 iec61850.ControlObjectClient_setControlModel(control, CONTROL_MODEL_DIRECT_NORMAL)
 
-            return self.operate(object_ref, value)
+            try:
+                return self.operate(object_ref, value)
+            finally:
+                if has_set and prev_model is not None:
+                    try:
+                        iec61850.ControlObjectClient_setControlModel(control, prev_model)
+                    except Exception as e:
+                        logger.debug("could not restore control model: %s", e)
 
         except (NotConnectedError, OperateError):
             raise
@@ -517,8 +575,13 @@ class _PyCommandTermHandler(_CommandTermHandlerBase):
             try:
                 control = self._libiec61850_control_object_client
                 last_error = iec61850.ControlObjectClient_getLastApplError(control)
-                result.last_error = last_error
-                result.success = last_error == 0
+                # getLastApplError returns a LastApplError proxy (.error/.addCause),
+                # not an int — compare the .error field (0 == no error == success).
+                error, add_cause = _appl_error_fields(last_error)
+                result.last_error = error if error is not None else 0
+                if add_cause is not None:
+                    result.add_cause = add_cause
+                result.success = error == 0
             except Exception as e:
                 logger.debug("reading last appl error in control callback: %s", e)
 
