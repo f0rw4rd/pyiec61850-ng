@@ -44,6 +44,9 @@ published on its own.
   v1.6.2 build and passes on v1.6.3.
 
 ### Fixed
+- Windows wheels: `IedServer_ignoreClientRequests` was linked to a no-op
+  stub (a v1.6.0-era link workaround), so ignoring client requests had no
+  effect on Windows. The real libiec61850 implementation is used now.
 - `test_double_start_raises` no longer fails without CAP_NET_RAW: a failed
   raw-socket open is detected via `GooseReceiver_isRunning` and skipped.
 
