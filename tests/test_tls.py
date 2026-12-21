@@ -484,6 +484,31 @@ class TestCreateTLSConfigurationBehavior(unittest.TestCase):
         binding.TLSConfiguration_setMinTlsVersion.assert_not_called()
         binding.TLSConfiguration_setMaxTlsVersion.assert_not_called()
 
+    def test_handshake_timeout_applied(self):
+        from pyiec61850.mms.tls import TLSConfig
+
+        binding = install_binding(self, modules=_TLS_MODULE)
+        result = self._create(TLSConfig(ca_certs=["ca.pem"], handshake_timeout_ms=2500))
+        binding.TLSConfiguration_setHandshakeTimeout.assert_called_once_with(result, 2500)
+
+    def test_handshake_timeout_not_applied_by_default(self):
+        from pyiec61850.mms.tls import TLSConfig
+
+        binding = install_binding(self, modules=_TLS_MODULE)
+        self._create(TLSConfig(ca_certs=["ca.pem"]))
+        binding.TLSConfiguration_setHandshakeTimeout.assert_not_called()
+
+    def test_handshake_timeout_non_positive_raises_and_destroys(self):
+        from pyiec61850.mms.tls import TLSConfig, TLSConfigError
+
+        for bad in (0, -1):
+            with self.subTest(timeout=bad):
+                binding = install_binding(self, modules=_TLS_MODULE)
+                with self.assertRaises(TLSConfigError):
+                    self._create(TLSConfig(ca_certs=["ca.pem"], handshake_timeout_ms=bad))
+                binding.TLSConfiguration_setHandshakeTimeout.assert_not_called()
+                binding.TLSConfiguration_destroy.assert_called_once()
+
     def test_chain_validation_without_ca_raises(self):
         from pyiec61850.mms.tls import TLSConfig, TLSConfigError
 

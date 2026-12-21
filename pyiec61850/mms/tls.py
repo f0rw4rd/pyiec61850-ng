@@ -119,6 +119,9 @@ class TLSConfig:
             pinned certificate.
         min_version: Minimum allowed TLS version (None = library default)
         max_version: Maximum allowed TLS version (None = library default)
+        handshake_timeout_ms: Maximum duration of the initial TLS handshake in
+            milliseconds (None = library default, 10000). Bounds how long a
+            peer that stalls the handshake can hold a connection.
     """
 
     own_cert: str = ""
@@ -132,6 +135,7 @@ class TLSConfig:
     insecure: bool = False
     min_version: Optional[TLSVersion] = None
     max_version: Optional[TLSVersion] = None
+    handshake_timeout_ms: Optional[int] = None
 
     @classmethod
     def pinning(
@@ -180,6 +184,7 @@ class TLSConfig:
             "insecure": self.insecure,
             "min_version": self.min_version,
             "max_version": self.max_version,
+            "handshake_timeout_ms": self.handshake_timeout_ms,
         }
 
 
@@ -235,6 +240,19 @@ def _apply_config(tls_config: Any, config: TLSConfig) -> None:
         if not hasattr(iec61850, "TLSConfiguration_setMaxTlsVersion"):
             raise TLSConfigError("TLS max_version pinning is not supported by this wheel")
         iec61850.TLSConfiguration_setMaxTlsVersion(tls_config, int(config.max_version))
+
+    if config.handshake_timeout_ms is not None:
+        # The native setter takes uint32_t and treats 0 as "restore default",
+        # so a non-positive value would silently mean 10 s; reject it instead.
+        if config.handshake_timeout_ms <= 0:
+            raise TLSConfigError(
+                f"handshake_timeout_ms must be positive, got {config.handshake_timeout_ms}"
+            )
+        if not hasattr(iec61850, "TLSConfiguration_setHandshakeTimeout"):
+            raise TLSConfigError(
+                "TLS handshake_timeout_ms is not supported by this wheel (needs libiec61850 1.6.3+)"
+            )
+        iec61850.TLSConfiguration_setHandshakeTimeout(tls_config, config.handshake_timeout_ms)
 
 
 def create_tls_configuration(config: TLSConfig) -> Any:

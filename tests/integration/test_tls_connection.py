@@ -12,7 +12,10 @@ from __future__ import annotations
 
 import os
 import shutil
+import socket
 import tempfile
+import threading
+import time
 import unittest
 
 from pyiec61850.mms import MMSClient
@@ -87,6 +90,38 @@ class TestTLSConnection(TLSServerCase):
         self.addCleanup(insecure.disconnect)
         self.assertTrue(insecure.is_connected)
         self.assertIn(LD_NAME, insecure.get_logical_devices())
+
+    def test_handshake_timeout_bounds_stalled_peer(self):
+        # A peer that accepts TCP but never answers the ClientHello must be
+        # dropped after handshake_timeout_ms (libiec61850 1.6.3+), well before
+        # the much longer MMS connect timeout would fire.
+        stall = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        stall.bind(("127.0.0.1", 0))
+        stall.listen(1)
+        self.addCleanup(stall.close)
+        accepted = []
+
+        def accept_and_hold():
+            try:
+                conn, _ = stall.accept()
+            except OSError:
+                return
+            accepted.append(conn)
+
+        threading.Thread(target=accept_and_hold, daemon=True).start()
+        self.addCleanup(lambda: [c.close() for c in accepted])
+
+        client = MMSClient(
+            "127.0.0.1",
+            stall.getsockname()[1],
+            tls=TLSConfig(insecure=True, handshake_timeout_ms=1000),
+        )
+        start = time.monotonic()
+        with self.assertRaises(ConnectionFailedError):
+            client.connect(timeout=20000)
+        elapsed = time.monotonic() - start
+        self.assertLess(elapsed, 8.0, msg=f"stalled handshake held {elapsed:.1f}s")
+        self.assertTrue(accepted, "client never reached the stalling peer")
 
     def test_wrong_pinned_cert_rejected(self):
         # Pinning the CA cert (not the server leaf) must NOT be accepted —
