@@ -5,6 +5,15 @@ All notable changes to this project are documented here. Versioning follows
 
 ## 1.6.3.1
 
+Also ships everything listed under 1.6.2.1 below, which was never
+published on its own.
+
+### Added
+- **Python 3.15 wheels** (cp315), Linux x86_64/aarch64 and Windows.
+- `TLSConfig(handshake_timeout_ms=...)`: caps the initial TLS handshake
+  (libiec61850 1.6.3+). Non-positive values raise `TLSConfigError`; older
+  wheels raise `TLSConfigError` instead of ignoring the setting.
+
 ### Changed
 - **Upgraded bundled libiec61850 from v1.6.2 to v1.6.3** (pinned at
   852d5ec6). Upstream release is mostly bug and vulnerability fixes: ACSE
@@ -22,11 +31,23 @@ All notable changes to this project are documented here. Versioning follows
   (less CPU, possibly slightly higher report latency).
 - `patches/tls_insecure.patch` rebased onto v1.6.3 (context change only).
 
+- CI actions bumped (checkout 7.0.0, setup-python 6.3.0, upload-artifact
+  7.0.1, download-artifact 8.0.1, gh-action-pypi-publish 1.14.0), still
+  pinned by SHA; build-system floor `setuptools>=82.0.1`.
+- Integration test server now built from libiec61850 v1.6.3 (was v1.6.0).
+
 ### Removed
 - `patches/goose_receiver_fixes.patch`: both backported fixes (#603
   off-by-one frame-length check, LIB61850-440 OOB read) are part of v1.6.3.
+  A new integration test replays exact-size, truncated, empty-APDU and
+  oversized GOOSE frames at the real receiver; it fails on an unpatched
+  v1.6.2 build and passes on v1.6.3.
 
-## 1.6.2.1
+### Fixed
+- `test_double_start_raises` no longer fails without CAP_NET_RAW: a failed
+  raw-socket open is detected via `GooseReceiver_isRunning` and skipped.
+
+## 1.6.2.1 (unreleased, included in 1.6.3.1)
 
 ### Fixed (code review — third pass: concurrency + type edges)
 - **TASE.2 InformationReport use-after-free**: `uninstall_information_report_handler`
