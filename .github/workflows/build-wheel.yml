@@ -102,8 +102,9 @@ jobs:
         python-version: ["3.9", "3.10", "3.11", "3.12", "3.13", "3.14", "3.15"]
         arch: [x86_64, aarch64]
         include:
+          # Pinned: ubuntu-latest (26.04) has no setup-python build of 3.9.
           - arch: x86_64
-            runner: ubuntu-latest
+            runner: ubuntu-24.04
           - arch: aarch64
             runner: ubuntu-24.04-arm
 
@@ -304,8 +305,11 @@ jobs:
           "LIB=$python_libs;$env:LIB" >> $env:GITHUB_ENV
 
           # Delay-load wpcap.dll so iec61850.dll can be loaded without Npcap installed.
+          # Examples are not shipped, and upstream v1.6.3's
+          # client_example_no_thread.c does not compile under MSVC (C2440).
           cmake .. `
             -DBUILD_PYTHON_BINDINGS=ON `
+            -DBUILD_EXAMPLES=OFF `
             -DCMAKE_BUILD_TYPE=Release `
             -DPython_ROOT_DIR="$python_root" `
             -DPython_FIND_STRATEGY=LOCATION `
