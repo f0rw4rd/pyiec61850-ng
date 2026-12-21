@@ -1370,6 +1370,7 @@ SVSubscriber_ASDU_hasRefrTm
 SVSubscriber_ASDU_hasSmpMod
 SVSubscriber_ASDU_hasSmpRate
 SVSubscriber_create
+SVSubscriber_createWithDstMac
 SVSubscriber_destroy
 SVSubscriber_setListener
 SettingGroupControlBlock_create
@@ -1480,6 +1481,8 @@ pyWrap_IedConnection_getRCBValues
 pyWrap_IedConnection_readObject
 pyWrap_IedConnection_setRCBValues
 pyWrap_IedConnection_writeObject
+pyWrap_queryLogAfter
+pyWrap_queryLogByTime
 sAcseAuthenticationParameter
 sDataAttribute
 sDataObject

@@ -240,8 +240,14 @@ DataObject* toDataObject(ModelNode * MN)
     }
 }
 
+/* NULL TLSConfiguration is legal in C for the *createWithConfig functions
+ * (means "plaintext server/connection"); rejecting it forced ServerConfig to
+ * be dropped entirely, since applying an IedServerConfig requires the
+ * createWithConfig path. Allow NULL there while still guarding elsewhere. */
 %typemap(check) TLSConfiguration {
-    if (!$1 && strstr("$symname", "_destroy") == NULL) {
+    if (!$1
+        && strstr("$symname", "_destroy") == NULL
+        && strstr("$symname", "createWithConfig") == NULL) {
         SWIG_exception_fail(SWIG_ValueError, "TLSConfiguration is NULL");
     }
 }
@@ -1140,6 +1146,71 @@ void CommParameters_setDstAddress(CommParameters *gooseCommParameters,
                                   uint8_t dst_mac_4,
                                   uint8_t dst_mac_5);
 
+
+/* ================================================================
+ * Helpers added to make otherwise-uncallable client APIs usable from Python.
+ * ================================================================ */
+%{
+/* SVSubscriber_create takes a raw uint8_t* ethAddr with no SWIG typemap, so a
+ * per-MAC SV filter could not be set from Python (passing bytes raised
+ * TypeError). Mirror the GOOSE setDstMac six-byte-arg pattern. */
+SVSubscriber SVSubscriber_createWithDstMac(uint8_t b0, uint8_t b1, uint8_t b2,
+                                           uint8_t b3, uint8_t b4, uint8_t b5,
+                                           uint16_t appID)
+{
+    uint8_t mac[6];
+    mac[0] = b0; mac[1] = b1; mac[2] = b2;
+    mac[3] = b3; mac[4] = b4; mac[5] = b5;
+    return SVSubscriber_create(mac, appID);
+}
+
+/* The queryLog* client functions report continuation via a bool* moreFollows
+ * out-param that SWIG cannot fill from Python (no typemap), and the raw calls
+ * also need a caller-owned IedClientError*, so they were uncallable. These
+ * wrappers own the error internally and return the journal LinkedList (NULL on
+ * error, wrapped natively by SWIG); the py_moreFollows argout typemap below
+ * appends the continuation flag, yielding a (journalList, moreFollows) tuple. */
+LinkedList pyWrap_queryLogByTime(IedConnection self, const char* logRef,
+                                 uint64_t startTime, uint64_t endTime,
+                                 bool* py_moreFollows)
+{
+    IedClientError error = IED_ERROR_OK;
+    return IedConnection_queryLogByTime(self, &error, logRef, startTime, endTime,
+                                        py_moreFollows);
+}
+
+LinkedList pyWrap_queryLogAfter(IedConnection self, const char* logRef,
+                                MmsValue* entryID, uint64_t timeStamp,
+                                bool* py_moreFollows)
+{
+    IedClientError error = IED_ERROR_OK;
+    return IedConnection_queryLogAfter(self, &error, logRef, entryID, timeStamp,
+                                       py_moreFollows);
+}
+%}
+SVSubscriber SVSubscriber_createWithDstMac(uint8_t b0, uint8_t b1, uint8_t b2,
+                                           uint8_t b3, uint8_t b4, uint8_t b5,
+                                           uint16_t appID);
+
+/* Return the continuation flag as a second tuple element (list, moreFollows). */
+%typemap(in, numinputs=0) bool* py_moreFollows (bool temp) {
+    temp = false;
+    $1 = &temp;
+}
+%typemap(argout) bool* py_moreFollows {
+    PyObject *mf = PyBool_FromLong(*$1 ? 1 : 0);
+    PyObject *old_result = $result;
+    $result = PyTuple_New(2);
+    PyTuple_SetItem($result, 0, old_result);
+    PyTuple_SetItem($result, 1, mf);
+}
+LinkedList pyWrap_queryLogByTime(IedConnection self, const char* logRef,
+                                 uint64_t startTime, uint64_t endTime,
+                                 bool* py_moreFollows);
+LinkedList pyWrap_queryLogAfter(IedConnection self, const char* logRef,
+                                MmsValue* entryID, uint64_t timeStamp,
+                                bool* py_moreFollows);
+%clear bool* py_moreFollows;
 
 /* Wrapper for synchronous functions */
 %{

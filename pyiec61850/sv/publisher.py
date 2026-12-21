@@ -76,6 +76,7 @@ class SVPublisher:
 
         self._interface = interface
         self._publisher = None
+        self._comm_params = None
         self._asdu = None
         self._running = False
         self._smp_cnt = 0
@@ -231,8 +232,26 @@ class SVPublisher:
             raise AlreadyStartedError()
 
         try:
-            # Create SV publisher
-            self._publisher = iec61850.SVPublisher_create(None, self._interface)
+            # Build CommParameters and apply the stored config (appId, VLAN,
+            # dst MAC). Previously start() passed None here and NEVER applied
+            # any of _app_id/_dst_mac/_vlan_id/_vlan_priority, so published
+            # frames always went out with the library defaults. Mirrors
+            # goose/publisher.py's start().
+            self._comm_params = iec61850.CommParameters()
+            if not self._comm_params:
+                raise PublishError("Failed to create CommParameters")
+
+            self._comm_params.appId = self._app_id
+            self._comm_params.vlanId = self._vlan_id
+            self._comm_params.vlanPriority = self._vlan_priority
+
+            # dstAddress is a C uint8_t[6] SWIG-exposed as an opaque pointer
+            # (no item assignment); use the byte-wise setter helper instead.
+            if self._dst_mac:
+                iec61850.CommParameters_setDstAddress(self._comm_params, *self._dst_mac[:6])
+
+            # Create SV publisher with the configured CommParameters.
+            self._publisher = iec61850.SVPublisher_create(self._comm_params, self._interface)
             if not self._publisher:
                 raise PublishError(f"Failed to create SVPublisher on {self._interface}")
 
@@ -250,6 +269,11 @@ class SVPublisher:
                 iec61850.SVPublisher_ASDU_addINT32(self._asdu)
                 for _ in range(self._num_int32_entries)
             ]
+
+            # Advertise the sample rate in the ASDU so subscribers can interpret
+            # smpCnt correctly.
+            if self._smp_rate:
+                iec61850.SVPublisher_ASDU_setSmpRate(self._asdu, self._smp_rate)
 
             # Set sample count entry
             iec61850.SVPublisher_ASDU_setSmpCntWrap(self._asdu, self._smp_rate)
@@ -289,9 +313,13 @@ class SVPublisher:
                     break
                 iec61850.SVPublisher_ASDU_setINT32(self._asdu, self._entry_offsets[i], int(val))
 
-            # Set sample count
+            # Set sample count. smp_rate == 0 is a valid "don't advertise a
+            # rate" configuration (start() guards setSmpRate/setSmpCntWrap on
+            # it), so guard the wrap here too — a plain modulo would raise
+            # ZeroDivisionError and make every publish fail.
             iec61850.SVPublisher_ASDU_setSmpCnt(self._asdu, self._smp_cnt)
-            self._smp_cnt = (self._smp_cnt + 1) % self._smp_rate
+            wrap = self._smp_rate if self._smp_rate else 65536
+            self._smp_cnt = (self._smp_cnt + 1) % wrap
 
             # Publish
             iec61850.SVPublisher_publish(self._publisher)
@@ -322,6 +350,7 @@ class SVPublisher:
             except Exception as e:
                 logger.warning(f"Error destroying SVPublisher: {e}")
         self._publisher = None
+        self._comm_params = None
         self._asdu = None
         self._running = False
 

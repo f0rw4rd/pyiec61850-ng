@@ -737,8 +737,8 @@ class TestTASE2ControlOperations(unittest.TestCase):
         self.mock_connection.write_variable.return_value = True
 
         client = TASE2Client()
-        # Manually set an expired select time (more than SBO_TIMEOUT ago)
-        client._sbo_select_times["ICC1/Breaker1"] = time.time() - 31  # 31 seconds ago
+        # SBO expiry uses a monotonic clock now (immune to wall-clock steps).
+        client._sbo_select_times["ICC1/Breaker1"] = time.monotonic() - 31  # 31 s ago
 
         with self.assertRaises(OperateError) as ctx:
             client.operate_device("ICC1", "Breaker1", 1)
@@ -1236,16 +1236,30 @@ class TestTASE2SecurityAnalysis(unittest.TestCase):
         self.assertGreater(len(points), 0)
 
     def test_test_control_access(self):
-        """Test test_control_access."""
+        """test_control_access is read-only: it inspects the variable list for
+        control variables and must NOT write to the device."""
         from pyiec61850.tase2 import TASE2Client
 
-        self.mock_connection.write_variable.return_value = True
-        self.mock_connection.read_variable.return_value = 0
+        self.mock_connection.get_domain_variables.return_value = [
+            "Breaker1_SBO",
+            "Breaker1$Oper$ctlVal",
+            "Analog1",
+        ]
 
         client = TASE2Client()
         result = client.test_control_access("ICC1", "Breaker1")
 
         self.assertTrue(result)
+        # Crucially, it must not have written anything to the device.
+        self.mock_connection.write_variable.assert_not_called()
+
+    def test_test_control_access_no_control_vars(self):
+        from pyiec61850.tase2 import TASE2Client
+
+        self.mock_connection.get_domain_variables.return_value = ["Analog1", "State2"]
+        client = TASE2Client()
+        self.assertFalse(client.test_control_access("ICC1", "Breaker1"))
+        self.mock_connection.write_variable.assert_not_called()
 
     def test_test_rbe_capability(self):
         """Test test_rbe_capability."""
@@ -1760,9 +1774,9 @@ class TestBilateralValidation(unittest.TestCase):
         from pyiec61850.tase2 import BLOCK_1, BLOCK_2, BLOCK_5, TASE2Client
 
         client = TASE2Client()
-        # Per ASN.1 BITSTRING: Block 1=0x80, Block 2=0x40, Block 5=0x08
-        # Block 1 + Block 2 + Block 5 = 0x80 | 0x40 | 0x08 = 0xC8
-        client._parse_supported_features(0xC8)
+        # Per ASN.1 BITSTRING: Block 1=0x01, Block 2=0x02, Block 5=0x10
+        # Block 1 + Block 2 + Block 5 = 0x01 | 0x02 | 0x10 = 0x13
+        client._parse_supported_features(0x13)
 
         blocks = client._server_capabilities["supported_blocks"]
         self.assertIn(BLOCK_1, blocks)
@@ -2350,8 +2364,8 @@ class TestBlock4Constants(unittest.TestCase):
         """Test SUPPORTED_FEATURES_BLOCK_4 constant."""
         from pyiec61850.tase2 import SUPPORTED_FEATURES_BLOCK_4
 
-        # Per ASN.1 BITSTRING: Block 4 = bit 3 = 0x10
-        self.assertEqual(SUPPORTED_FEATURES_BLOCK_4, 0x10)
+        # Per ASN.1 BITSTRING: Block 4 = bit 3 = 0x08
+        self.assertEqual(SUPPORTED_FEATURES_BLOCK_4, 0x08)
 
 
 class TestBlock4Exceptions(unittest.TestCase):
@@ -2871,9 +2885,9 @@ class TestBlock4SupportedFeatures(unittest.TestCase):
         from pyiec61850.tase2 import BLOCK_1, BLOCK_4, TASE2Client
 
         client = TASE2Client()
-        # Per ASN.1 BITSTRING: Block 1=0x80, Block 4=0x10
-        # Block 1 + Block 4 = 0x80 | 0x10 = 0x90
-        client._parse_supported_features(0x90)
+        # Per ASN.1 BITSTRING: Block 1=0x01, Block 4=0x08
+        # Block 1 + Block 4 = 0x01 | 0x08 = 0x09
+        client._parse_supported_features(0x09)
 
         blocks = client._server_capabilities["supported_blocks"]
         self.assertIn(BLOCK_1, blocks)
@@ -2884,9 +2898,9 @@ class TestBlock4SupportedFeatures(unittest.TestCase):
         from pyiec61850.tase2 import BLOCK_1, BLOCK_2, BLOCK_4, BLOCK_5, TASE2Client
 
         client = TASE2Client()
-        # Per ASN.1 BITSTRING: Block 1=0x80, Block 2=0x40, Block 4=0x10, Block 5=0x08
-        # Blocks 1+2+4+5: 0x80 | 0x40 | 0x10 | 0x08 = 0xD8
-        client._parse_supported_features(0xD8)
+        # Per ASN.1 BITSTRING: Block 1=0x01, Block 2=0x02, Block 4=0x08, Block 5=0x10
+        # Blocks 1+2+4+5: 0x01 | 0x02 | 0x08 | 0x10 = 0x1B
+        client._parse_supported_features(0x1B)
 
         blocks = client._server_capabilities["supported_blocks"]
         self.assertIn(BLOCK_1, blocks)
@@ -3679,14 +3693,17 @@ class TestEditionAwareTimestamps(unittest.TestCase):
         with self.assertRaises(ValueError):
             client.tase2_edition = "invalid"
 
-    def test_convert_timestamp_1996_seconds(self):
-        """Test timestamp conversion with 1996 edition (seconds)."""
+    def test_convert_timestamp_1996_is_still_milliseconds(self):
+        """The extractor always feeds milliseconds (MmsValue_getUtcTimeInMs),
+        so _convert_timestamp treats its input as ms for every edition — the
+        1996 setting must NOT reinterpret it as seconds (which put timestamps
+        ~1000x in the future)."""
         from pyiec61850.tase2 import TASE2_EDITION_1996, TASE2Client
 
         client = TASE2Client()
         client.tase2_edition = TASE2_EDITION_1996
-        # 2025-01-01 00:00:00 UTC = 1735689600 seconds
-        result = client._convert_timestamp(1735689600)
+        # 2025-01-01 00:00:00 UTC = 1735689600000 ms
+        result = client._convert_timestamp(1735689600000)
         self.assertIsNotNone(result)
         self.assertEqual(result.year, 2025)
         self.assertEqual(result.month, 1)
@@ -4458,10 +4475,10 @@ class TestSupportedFeaturesAllBlocks(unittest.TestCase):
 
         client = TASE2Client()
         # All 9 blocks set:
-        # Octet 1: 0xFF (blocks 1-8, bits 0-7)
-        # Octet 2 MSB: 0x80 shifted to 0x8000 (block 9, bit 8)
-        # Total: 0xFF | 0x8000 = 0x80FF
-        client._parse_supported_features(0x80FF)
+        # Blocks 1-8: bits 0-7 = 0xFF
+        # Block 9: bit 8 = 0x100
+        # Total: 0xFF | 0x100 = 0x1FF
+        client._parse_supported_features(0x1FF)
 
         blocks = client._server_capabilities["supported_blocks"]
         for block in [
@@ -4527,23 +4544,23 @@ class TestSupportedFeaturesAllBlocks(unittest.TestCase):
             SUPPORTED_FEATURES_BLOCK_9,
         )
 
-        self.assertEqual(SUPPORTED_FEATURES_BLOCK_1, 0x80)
-        self.assertEqual(SUPPORTED_FEATURES_BLOCK_2, 0x40)
-        self.assertEqual(SUPPORTED_FEATURES_BLOCK_3, 0x20)
-        self.assertEqual(SUPPORTED_FEATURES_BLOCK_4, 0x10)
-        self.assertEqual(SUPPORTED_FEATURES_BLOCK_5, 0x08)
-        self.assertEqual(SUPPORTED_FEATURES_BLOCK_6, 0x04)
-        self.assertEqual(SUPPORTED_FEATURES_BLOCK_7, 0x02)
-        self.assertEqual(SUPPORTED_FEATURES_BLOCK_8, 0x01)
-        self.assertEqual(SUPPORTED_FEATURES_BLOCK_9, 0x8000)
+        self.assertEqual(SUPPORTED_FEATURES_BLOCK_1, 0x01)
+        self.assertEqual(SUPPORTED_FEATURES_BLOCK_2, 0x02)
+        self.assertEqual(SUPPORTED_FEATURES_BLOCK_3, 0x04)
+        self.assertEqual(SUPPORTED_FEATURES_BLOCK_4, 0x08)
+        self.assertEqual(SUPPORTED_FEATURES_BLOCK_5, 0x10)
+        self.assertEqual(SUPPORTED_FEATURES_BLOCK_6, 0x20)
+        self.assertEqual(SUPPORTED_FEATURES_BLOCK_7, 0x40)
+        self.assertEqual(SUPPORTED_FEATURES_BLOCK_8, 0x80)
+        self.assertEqual(SUPPORTED_FEATURES_BLOCK_9, 0x100)
 
     def test_blocks_6_through_8_first_octet(self):
-        """Test blocks 6-8 in the low bits of the first octet."""
+        """Test blocks 6-8 in the high bits of the first octet."""
         from pyiec61850.tase2 import BLOCK_6, BLOCK_7, BLOCK_8, TASE2Client
 
         client = TASE2Client()
-        # Blocks 6+7+8 = 0x04 | 0x02 | 0x01 = 0x07
-        client._parse_supported_features(0x07)
+        # Blocks 6+7+8 = 0x20 | 0x40 | 0x80 = 0xE0
+        client._parse_supported_features(0xE0)
 
         blocks = client._server_capabilities["supported_blocks"]
         self.assertIn(BLOCK_6, blocks)
@@ -4562,11 +4579,11 @@ class TestSupportedFeaturesAllBlocks(unittest.TestCase):
         self.assertEqual(blocks, [])
 
     def test_typical_d2000_bitstring(self):
-        """Test parsing the typical D2000 bitstring (0xC0 = blocks 1+2)."""
+        """Test parsing the typical D2000 bitstring (0x03 = blocks 1+2)."""
         from pyiec61850.tase2 import BLOCK_1, BLOCK_2, TASE2Client
 
         client = TASE2Client()
-        client._parse_supported_features(0xC0)
+        client._parse_supported_features(0x03)
 
         blocks = client._server_capabilities["supported_blocks"]
         self.assertEqual(blocks, [BLOCK_1, BLOCK_2])
@@ -4576,7 +4593,7 @@ class TestSupportedFeaturesAllBlocks(unittest.TestCase):
         from pyiec61850.tase2 import TASE2Client
 
         client = TASE2Client()
-        client._parse_supported_features(0xC8)  # blocks 1, 2, 5
+        client._parse_supported_features(0x13)  # blocks 1, 2, 5
 
         summary = client._server_capabilities["supported_blocks_summary"]
         self.assertIn("Block 1", summary)
@@ -4601,8 +4618,8 @@ class TestSupportedFeaturesAllBlocks(unittest.TestCase):
         from pyiec61850.tase2 import TASE2Client
 
         client = TASE2Client()
-        # Parse blocks 1, 2, 5 (0xC8)
-        client._parse_supported_features(0xC8)
+        # Parse blocks 1, 2, 5 (0x13)
+        client._parse_supported_features(0x13)
 
         result = client.get_server_blocks()
 
@@ -4652,7 +4669,7 @@ class TestSupportedFeaturesAllBlocks(unittest.TestCase):
         from pyiec61850.tase2 import TASE2Client
 
         client = TASE2Client()
-        client._parse_supported_features(0x80FF)  # all 9 blocks
+        client._parse_supported_features(0x1FF)  # all 9 blocks
 
         result = client.get_server_blocks()
 

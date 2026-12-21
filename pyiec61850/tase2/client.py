@@ -971,9 +971,15 @@ class TASE2Client:
             timestamp = self._extract_timestamp(raw_value)
             cov_counter = self._extract_cov_counter(raw_value)
 
+            # Keep `quality` in the module's exported GOOD/INVALID vocabulary so
+            # `pv.quality == QUALITY_GOOD` works and matches the error paths
+            # (read_points/enumerate set QUALITY_INVALID). The detailed
+            # validity (VALID/SUSPECT/HELD/NOT_VALID) is available via `flags`.
+            quality = QUALITY_GOOD if (flags is None or flags.is_valid) else QUALITY_INVALID
+
             return PointValue(
                 value=value,
-                quality=flags.validity_name if flags else QUALITY_GOOD,
+                quality=quality,
                 flags=flags,
                 timestamp=timestamp,
                 cov_counter=cov_counter,
@@ -1029,12 +1035,23 @@ class TASE2Client:
 
             # Use cached MMS type constants for comparisons
             if mms_type == _MMS_TYPES["FLOAT"]:
+                # toFloat casts a 64-bit value through C float, dropping
+                # precision; prefer the lossless double accessor.
+                if hasattr(iec61850, "MmsValue_toDouble"):
+                    return iec61850.MmsValue_toDouble(mms_value)
                 return iec61850.MmsValue_toFloat(mms_value)
 
             if mms_type == _MMS_TYPES["INTEGER"]:
+                # toInt32 truncates a 64-bit integer to its low word.
+                if hasattr(iec61850, "MmsValue_toInt64"):
+                    return iec61850.MmsValue_toInt64(mms_value)
                 return iec61850.MmsValue_toInt32(mms_value)
 
             if mms_type == _MMS_TYPES["UNSIGNED"]:
+                # toUint32 truncates a >32-bit unsigned; toInt64 carries the
+                # full width without sign-extending.
+                if hasattr(iec61850, "MmsValue_toInt64"):
+                    return iec61850.MmsValue_toInt64(mms_value)
                 return iec61850.MmsValue_toUint32(mms_value)
 
             if mms_type == _MMS_TYPES["BOOLEAN"]:
@@ -1047,17 +1064,15 @@ class TASE2Client:
             if mms_type == _MMS_TYPES["BIT_STRING"]:
                 return iec61850.MmsValue_getBitStringAsInteger(mms_value)
 
-            # Try generic float extraction
+            # For any other type (octet string, UTC/binary time, BCD, …) defer
+            # to the canonical converter rather than coercing to a garbage
+            # float/int; it handles the remaining MMS types correctly.
             try:
-                return iec61850.MmsValue_toFloat(mms_value)
-            except Exception as e:
-                logger.debug("float extraction of mms value: %s", e)
+                from ..mms.utils import mms_value_to_python
 
-            # Try int extraction
-            try:
-                return iec61850.MmsValue_toInt32(mms_value)
+                return mms_value_to_python(mms_value)
             except Exception as e:
-                logger.debug("int extraction of mms value: %s", e)
+                logger.debug("canonical conversion of mms value: %s", e)
 
             return mms_value
 
@@ -1085,13 +1100,16 @@ class TASE2Client:
                         return DataFlags()
                     flags_element = iec61850.MmsValue_getElement(raw_value, 1)
                     if flags_element:
-                        # Extract as integer
+                        # TASE.2 DataFlags (quality) is encoded as an MMS BIT
+                        # STRING; MmsValue_toInt32 returns 0 for a bitstring, so
+                        # quality always decoded as GOOD, masking SUSPECT/HELD/
+                        # NOT_VALID and the source/normal-value/timestamp bits.
+                        # Read bitstrings via getBitStringAsInteger.
                         flags_type = iec61850.MmsValue_getType(flags_element)
-                        if flags_type in (
-                            _MMS_TYPES["INTEGER"],
-                            _MMS_TYPES["UNSIGNED"],
-                            _MMS_TYPES["BIT_STRING"],
-                        ):
+                        if flags_type == _MMS_TYPES["BIT_STRING"]:
+                            flags_raw = iec61850.MmsValue_getBitStringAsInteger(flags_element)
+                            return DataFlags.from_raw(flags_raw)
+                        if flags_type in (_MMS_TYPES["INTEGER"], _MMS_TYPES["UNSIGNED"]):
                             flags_raw = iec61850.MmsValue_toInt32(flags_element)
                             return DataFlags.from_raw(flags_raw)
                 except Exception as e:
@@ -1137,36 +1155,22 @@ class TASE2Client:
         return None
 
     def _convert_timestamp(self, raw_ts: int) -> Optional[datetime]:
-        """Convert a raw timestamp value to datetime, respecting edition setting.
+        """Convert a raw millisecond timestamp to a UTC datetime.
+
+        The only caller extracts the value via ``MmsValue_getUtcTimeInMs``,
+        which normalizes every TASE.2 edition to milliseconds since epoch, so
+        the value is always ms here. (An earlier version interpreted the
+        1996-edition value as seconds, producing timestamps ~1000x in the
+        future when ``tase2_edition`` was set to "1996.08".)
 
         Args:
-            raw_ts: Raw timestamp value (seconds or milliseconds since epoch)
+            raw_ts: Timestamp in milliseconds since epoch.
 
         Returns:
-            datetime in UTC, or None if conversion fails
+            datetime in UTC, or None if conversion fails.
         """
         try:
-            edition = self._tase2_edition
-
-            if edition == TASE2_EDITION_1996:
-                # 1996 edition: value is in seconds
-                return datetime.fromtimestamp(raw_ts, tz=timezone.utc)
-            elif edition == TASE2_EDITION_2000:
-                # 2000 edition: value is in milliseconds
-                return datetime.fromtimestamp(raw_ts / 1000.0, tz=timezone.utc)
-            else:
-                # Auto-detect: if value > year 3000 in seconds, it's likely ms
-                # Threshold: year 3000 ~ 32503680000 seconds
-                if raw_ts > 32503680000:
-                    return datetime.fromtimestamp(raw_ts / 1000.0, tz=timezone.utc)
-                else:
-                    # Could be seconds or small ms value
-                    # Heuristic: if > year 2000 in seconds (946684800),
-                    # treat as seconds; otherwise treat as ms
-                    if raw_ts > 946684800:
-                        return datetime.fromtimestamp(raw_ts / 1000.0, tz=timezone.utc)
-                    else:
-                        return datetime.fromtimestamp(raw_ts, tz=timezone.utc)
+            return datetime.fromtimestamp(raw_ts / 1000.0, tz=timezone.utc)
         except (OSError, OverflowError, ValueError) as e:
             logger.debug(f"Timestamp conversion failed for {raw_ts}: {e}")
             return None
@@ -1259,6 +1263,7 @@ class TASE2Client:
         """
         self._ensure_connected()
 
+        values = []
         try:
             values = self._connection.read_data_set_values(domain, name)
             results = []
@@ -1272,6 +1277,10 @@ class TASE2Client:
             raise
         except Exception as e:
             raise ReadError(f"{domain}/{name}", str(e))
+        finally:
+            # read_data_set_values returns caller-owned MmsValue clones.
+            for raw_val in values:
+                self._cleanup_mms_value(raw_val)
 
     def create_data_set(
         self,
@@ -1720,6 +1729,13 @@ class TASE2Client:
 
         The callback receives a TransferReport as its argument.
 
+        WARNING: the callback runs on libiec61850's connection receive thread.
+        Do NOT issue a synchronous request on this client from inside it
+        (read_point, write_point, get_rcb_values, …) — the response is handled
+        by the same thread that is blocked in your callback, so it deadlocks
+        until the request times out. Hand the report to a queue/another thread
+        and return quickly. Use get_next_report() for blocking-style consumption.
+
         Args:
             callback: Callable that takes a TransferReport, or None to clear
         """
@@ -1887,7 +1903,7 @@ class TASE2Client:
                 # Write select value (typically 1 or True)
                 self._connection.write_variable(domain, select_var, 1)
                 # Record select timestamp for timeout tracking
-                self._sbo_select_times[device_key] = time.time()
+                self._sbo_select_times[device_key] = time.monotonic()
 
                 # Try to read back CheckBack ID
                 checkback_id = None
@@ -1915,7 +1931,7 @@ class TASE2Client:
         try:
             self.read_point(domain, device)
             # Record select timestamp for implicit select
-            self._sbo_select_times[device_key] = time.time()
+            self._sbo_select_times[device_key] = time.monotonic()
             self._sbo_states[device_key] = SBOState(
                 select_time=time.time(),
                 domain=domain,
@@ -1954,7 +1970,7 @@ class TASE2Client:
         # Check if SBO select has expired
         if device_key in self._sbo_select_times:
             select_time = self._sbo_select_times[device_key]
-            elapsed = time.time() - select_time
+            elapsed = time.monotonic() - select_time
             if elapsed > SBO_TIMEOUT:
                 # Clear expired select
                 del self._sbo_select_times[device_key]
@@ -2741,25 +2757,36 @@ class TASE2Client:
 
     def test_control_access(self, domain: str, device: str) -> bool:
         """
-        Test if a device is controllable.
+        Test whether a device looks controllable, WITHOUT mutating it.
 
-        Attempts to verify if the device can be selected for control
-        without actually performing any control action.
+        Checks the domain's variable list for control-related variables
+        associated with the device (SBO/Select/Oper/ctlVal patterns). It does
+        NOT select or operate — an earlier version called select_device(),
+        which WRITES to the device, so a "test" could actually drive a real
+        select/operate on a live RTU. This probe is read-only.
 
         Args:
             domain: Domain name
             device: Device name
 
         Returns:
-            True if device appears controllable
+            True if the device exposes control variables
         """
         self._ensure_connected()
 
+        control_suffixes = ("_SBO", "$SBO", "$SBOw", "_Select", "$Oper", "ctlVal", "_TAG")
         try:
-            # Try to select the device
-            return self.select_device(domain, device)
-        except Exception:
+            variables = self._connection.get_domain_variables(domain)
+        except Exception as e:
+            logger.debug("test_control_access variable enumeration failed: %s", e)
             return False
+
+        device_lower = device.lower()
+        for var in variables:
+            v = var.lower()
+            if device_lower in v and any(s.lower() in v for s in control_suffixes):
+                return True
+        return False
 
     def test_rbe_capability(self, domain: str) -> bool:
         """
@@ -3053,6 +3080,7 @@ class TASE2Client:
             member_refs = [f"{domain}/{name}" for name in names]
             self._connection.create_data_set(domain, temp_ds_name, member_refs)
 
+            raw_values = []
             try:
                 # Read all values in one MMS call
                 raw_values = self._connection.read_data_set_values(domain, temp_ds_name)
@@ -3076,7 +3104,9 @@ class TASE2Client:
                 return results
 
             finally:
-                # Always delete the temporary data set
+                # Free the caller-owned MmsValue clones, then delete the temp DS.
+                for raw_val in raw_values:
+                    self._cleanup_mms_value(raw_val)
                 try:
                     self._connection.delete_data_set(domain, temp_ds_name)
                 except Exception as e:

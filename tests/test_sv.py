@@ -126,6 +126,58 @@ class TestSVSubscriber(unittest.TestCase):
                 sub.set_listener(cb)
                 self.assertEqual(sub._listener, cb)
 
+    def test_set_listener_while_running_raises(self):
+        """set_listener after start() is a silent no-op in the C director, so it
+        must raise instead of appearing to work."""
+        with patch("pyiec61850.sv.subscriber._HAS_IEC61850", True):
+            with patch("pyiec61850.sv.subscriber.iec61850"):
+                from pyiec61850.sv import AlreadyStartedError, SVSubscriber
+
+                sub = SVSubscriber("eth0")
+                sub._running = True
+                with self.assertRaises(AlreadyStartedError):
+                    sub.set_listener(Mock())
+
+    def test_start_uses_mac_helper_when_dst_mac_set(self):
+        """With a dst_mac set, start() uses the SVSubscriber_createWithDstMac
+        binding helper (six byte args + appid), not the plain create."""
+        with patch("pyiec61850.sv.subscriber._HAS_IEC61850", True):
+            with patch("pyiec61850.sv.subscriber.iec61850") as mock_iec:
+                mock_iec.SVReceiver_create.return_value = Mock()
+                mock_iec.SVSubscriber_createWithDstMac.return_value = Mock()
+                mock_iec.SVReceiver_isRunning.return_value = True
+
+                from pyiec61850.sv import SVSubscriber
+
+                sub = SVSubscriber("eth0")
+                sub.set_app_id(0x4000)
+                sub.set_dst_mac(b"\x01\x0c\xcd\x04\x00\x01")
+                self.addCleanup(sub.stop)
+                sub.start()
+
+                mock_iec.SVSubscriber_createWithDstMac.assert_called_once_with(
+                    0x01, 0x0C, 0xCD, 0x04, 0x00, 0x01, 0x4000
+                )
+
+    def test_start_falls_back_to_none_mac_without_helper(self):
+        """Without the helper, start() passes None MAC (APPID-only) and warns."""
+        with patch("pyiec61850.sv.subscriber._HAS_IEC61850", True):
+            with patch("pyiec61850.sv.subscriber.iec61850") as mock_iec:
+                del mock_iec.SVSubscriber_createWithDstMac
+                mock_iec.SVReceiver_create.return_value = Mock()
+                mock_iec.SVSubscriber_create.return_value = Mock()
+                mock_iec.SVReceiver_isRunning.return_value = True
+
+                from pyiec61850.sv import SVSubscriber
+
+                sub = SVSubscriber("eth0")
+                sub.set_app_id(0x4000)
+                sub.set_dst_mac(b"\x01\x0c\xcd\x04\x00\x01")
+                self.addCleanup(sub.stop)
+                sub.start()
+
+                mock_iec.SVSubscriber_create.assert_called_once_with(None, 0x4000)
+
     def test_start_success(self):
         with patch("pyiec61850.sv.subscriber._HAS_IEC61850", True):
             with patch("pyiec61850.sv.subscriber.iec61850") as mock_iec:
@@ -136,6 +188,7 @@ class TestSVSubscriber(unittest.TestCase):
                 from pyiec61850.sv import SVSubscriber
 
                 sub = SVSubscriber("eth0")
+                sub.set_app_id(0x4000)  # APPID is a required exact-match filter
                 sub.start()
                 self.assertTrue(sub.is_running)
 
@@ -159,6 +212,7 @@ class TestSVSubscriber(unittest.TestCase):
                 from pyiec61850.sv import InterfaceError, SVSubscriber
 
                 sub = SVSubscriber("eth0")
+                sub.set_app_id(0x4000)  # APPID is a required exact-match filter
                 with self.assertRaises(InterfaceError):
                     sub.start()
 
@@ -172,6 +226,7 @@ class TestSVSubscriber(unittest.TestCase):
                 from pyiec61850.sv import SVSubscriber
 
                 sub = SVSubscriber("eth0")
+                sub.set_app_id(0x4000)  # APPID is a required exact-match filter
                 sub.start()
                 sub.stop()
 
@@ -188,6 +243,7 @@ class TestSVSubscriber(unittest.TestCase):
                 from pyiec61850.sv import SVSubscriber
 
                 with SVSubscriber("eth0") as sub:
+                    sub.set_app_id(0x4000)  # APPID is a required exact-match filter
                     sub.start()
                 self.assertFalse(sub.is_running)
 
@@ -232,6 +288,37 @@ class TestSVPublisher(unittest.TestCase):
                 pub = SVPublisher("eth0")
                 pub.start()
                 self.assertTrue(pub.is_running)
+
+    def test_start_applies_comm_params_and_smp_rate(self):
+        """start() must build a CommParameters from the stored config and apply
+        the sample rate to the ASDU (previously it passed None and applied
+        nothing)."""
+        with patch("pyiec61850.sv.publisher._HAS_IEC61850", True):
+            with patch("pyiec61850.sv.publisher.iec61850") as mock_iec:
+                mock_comm = Mock()
+                mock_iec.CommParameters.return_value = mock_comm
+                mock_iec.SVPublisher_create.return_value = Mock()
+                mock_asdu = Mock()
+                mock_iec.SVPublisher_addASDU.return_value = mock_asdu
+
+                from pyiec61850.sv import SVPublisher
+
+                pub = SVPublisher("eth0")
+                pub.set_app_id(0x4001)
+                pub.set_vlan(100, 6)
+                pub.set_smp_rate(4800)
+                self.addCleanup(pub.stop)
+                pub.start()
+
+                # CommParameters built and passed to SVPublisher_create.
+                self.assertEqual(mock_comm.appId, 0x4001)
+                self.assertEqual(mock_comm.vlanId, 100)
+                self.assertEqual(mock_comm.vlanPriority, 6)
+                mock_iec.CommParameters_setDstAddress.assert_called_once_with(
+                    mock_comm, *pub._dst_mac
+                )
+                mock_iec.SVPublisher_create.assert_called_once_with(mock_comm, "eth0")
+                mock_iec.SVPublisher_ASDU_setSmpRate.assert_called_once_with(mock_asdu, 4800)
 
     def test_publish_not_started(self):
         with patch("pyiec61850.sv.publisher._HAS_IEC61850", True):
@@ -282,8 +369,28 @@ class TestSVSubscriberCrashPaths(unittest.TestCase):
                 from pyiec61850.sv import SubscriptionError, SVSubscriber
 
                 sub = SVSubscriber("eth0")
+                sub.set_app_id(0x4000)  # APPID is a required exact-match filter
                 with self.assertRaises(SubscriptionError):
                     sub.start()
+
+    def test_start_requires_app_id(self):
+        """start() without a configured APPID must raise SubscriptionError.
+
+        APPID is an exact-match filter in libiec61850; leaving it unset would
+        silently reject every standard SV stream (which use 0x4000).
+        """
+        with patch("pyiec61850.sv.subscriber._HAS_IEC61850", True):
+            with patch("pyiec61850.sv.subscriber.iec61850") as mock_iec:
+                mock_iec.SVReceiver_create.return_value = Mock()
+                mock_iec.SVSubscriber_create.return_value = Mock()
+                mock_iec.SVReceiver_isRunning.return_value = True
+
+                from pyiec61850.sv import SubscriptionError, SVSubscriber
+
+                sub = SVSubscriber("eth0")  # no set_app_id()
+                with self.assertRaises(SubscriptionError):
+                    sub.start()
+                self.assertFalse(sub.is_running)
 
     def test_start_subscriber_create_null(self):
         """SVSubscriber_create returning NULL must raise SubscriptionError."""
@@ -295,6 +402,7 @@ class TestSVSubscriberCrashPaths(unittest.TestCase):
                 from pyiec61850.sv import SubscriptionError, SVSubscriber
 
                 sub = SVSubscriber("eth0")
+                sub.set_app_id(0x4000)  # APPID is a required exact-match filter
                 with self.assertRaises(SubscriptionError):
                     sub.start()
 
@@ -327,6 +435,7 @@ class TestSVSubscriberCrashPaths(unittest.TestCase):
                 from pyiec61850.sv import SVSubscriber
 
                 sub = SVSubscriber("eth0")
+                sub.set_app_id(0x4000)  # APPID is a required exact-match filter
                 sub.set_listener(Mock())
                 sub.start()
 
@@ -352,6 +461,7 @@ class TestSVSubscriberCrashPaths(unittest.TestCase):
                 from pyiec61850.sv import SubscriptionError, SVSubscriber
 
                 sub = SVSubscriber("eth0")
+                sub.set_app_id(0x4000)  # APPID is a required exact-match filter
                 with self.assertRaises(SubscriptionError):
                     sub.start()
 
@@ -406,6 +516,7 @@ class TestSVSubscriberCrashPaths(unittest.TestCase):
                 from pyiec61850.sv import SVSubscriber
 
                 sub = SVSubscriber("eth0")
+                sub.set_app_id(0x4000)  # APPID is a required exact-match filter
                 sub.start()
                 sub.stop()
                 sub.stop()  # Must be no-op

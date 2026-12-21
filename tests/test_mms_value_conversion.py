@@ -67,6 +67,9 @@ class TestMmsValueToPython(unittest.TestCase):
         mock_iec.MMS_BOOLEAN = 2
         mock_iec.MMS_INTEGER = 4
         mock_iec.MmsValue_getType.return_value = 5
+        # Corrected converter uses toInt64 (full width) for MMS_UNSIGNED so a
+        # >32-bit unsigned isn't truncated.
+        mock_iec.MmsValue_toInt64.return_value = 65535
         mock_iec.MmsValue_toUint32.return_value = 65535
         result = self._call(mock_iec, Mock())
         self.assertEqual(result, 65535)
@@ -79,6 +82,8 @@ class TestMmsValueToPython(unittest.TestCase):
         mock_iec.MMS_INTEGER = 4
         mock_iec.MMS_UNSIGNED = 5
         mock_iec.MmsValue_getType.return_value = 6
+        # Corrected converter prefers the lossless MmsValue_toDouble.
+        mock_iec.MmsValue_toDouble.return_value = 3.14
         mock_iec.MmsValue_toFloat.return_value = 3.14
         result = self._call(mock_iec, Mock())
         self.assertAlmostEqual(result, 3.14)
@@ -270,6 +275,7 @@ class TestMmsValueToPython(unittest.TestCase):
         mock_iec.MmsValue_getType.side_effect = [1, 6]
         mock_iec.MmsValue_getArraySize.return_value = 1
         mock_iec.MmsValue_getElement.return_value = field0
+        mock_iec.MmsValue_toDouble.return_value = 2.71
         mock_iec.MmsValue_toFloat.return_value = 2.71
 
         result = self._call(mock_iec, struct_val)

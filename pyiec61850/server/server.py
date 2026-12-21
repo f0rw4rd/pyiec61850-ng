@@ -232,21 +232,18 @@ class IedServer:
 
             # Create IED server.
             #
-            # IedServer_createWithConfig's C signature allows NULL for the
-            # TLSConfiguration argument, but the SWIG typemap enforces
-            # non-null — passing None raises ValueError. So we can only
-            # use the withConfig path when TLS is actually configured.
-            # When it isn't, fall back to plain IedServer_create and note
-            # that per-connection ServerConfig settings (max_connections,
-            # edition, dynamic datasets, file service) will not be applied
-            # at create time.
-            if (
-                self._ied_server_config
-                and hasattr(iec61850, "IedServer_createWithConfig")
-                and getattr(self._config, "tls", None) is not None
-            ):
+            # createWithConfig is the only path that applies the IedServerConfig
+            # (max_connections, edition, dynamic datasets, file service). The
+            # TLSConfiguration argument is NULL-legal in C and the SWIG typemap
+            # now permits None for this function specifically, so we use
+            # createWithConfig whenever a config exists — passing self._config.tls
+            # (which may be None for a plaintext server). Previously this path
+            # required a non-None tls, and ServerConfig had no tls field at all,
+            # so every ServerConfig field except port was silently ignored.
+            tls = getattr(self._config, "tls", None)
+            if self._ied_server_config and hasattr(iec61850, "IedServer_createWithConfig"):
                 self._server = iec61850.IedServer_createWithConfig(
-                    self._model, self._config.tls, self._ied_server_config
+                    self._model, tls, self._ied_server_config
                 )
             else:
                 self._server = iec61850.IedServer_create(self._model)
@@ -288,10 +285,17 @@ class IedServer:
             self._running = True
             logger.info(f"IEC 61850 server started on port {port}")
 
-        except (AlreadyRunningError, ModelError, ServerError):
+        except AlreadyRunningError:
+            # Raised before any allocation; nothing to clean up.
+            raise
+        except (ModelError, ServerError):
+            # Free the half-created native server/config so a failed start
+            # (e.g. port in use) doesn't leak a handle per attempt, but keep
+            # the loaded model so the caller can fix the problem and retry.
+            self._cleanup(destroy_model=False)
             raise
         except Exception as e:
-            self._cleanup()
+            self._cleanup(destroy_model=False)
             raise ServerError(f"Failed to start server: {e}")
 
     def stop(self) -> None:
@@ -329,8 +333,14 @@ class IedServer:
         to_da = getattr(iec61850, "toDataAttribute", None)
         return to_da(node) if to_da is not None else node
 
-    def _cleanup(self) -> None:
-        """Clean up all native resources."""
+    def _cleanup(self, destroy_model: bool = True) -> None:
+        """Clean up native resources.
+
+        Args:
+            destroy_model: When False, the loaded IedModel is preserved so the
+                instance can be restarted (used on a failed start()). stop()
+                and __del__ pass True for a full teardown.
+        """
         self._control_subscribers.clear()
         self._control_handlers.clear()
 
@@ -361,12 +371,13 @@ class IedServer:
                 logger.debug("destroying IedServerConfig: %s", e)
         self._ied_server_config = None
 
-        if self._model:
-            try:
-                iec61850.IedModel_destroy(self._model)
-            except Exception as e:
-                logger.warning(f"Error destroying model: {e}")
-        self._model = None
+        if destroy_model:
+            if self._model:
+                try:
+                    iec61850.IedModel_destroy(self._model)
+                except Exception as e:
+                    logger.warning(f"Error destroying model: {e}")
+            self._model = None
         self._running = False
 
     def update_boolean(self, reference: str, value: bool) -> None:
@@ -550,8 +561,12 @@ class IedServer:
 
         Args:
             object_ref: Full data object reference (e.g., "myLD/CSWI1.Pos")
-            handler: Callable that receives (control_action, value, test)
-                     and returns a ControlHandlerResult
+            handler: Callable that receives (control_action, value, test) and
+                     returns a ControlHandlerResult — return CONTROL_RESULT_OK
+                     to accept the command, CONTROL_RESULT_FAILED to reject, or
+                     CONTROL_RESULT_WAITING for asynchronous handling. (Do NOT
+                     return the CheckHandlerResult-style CONTROL_ACCEPTED here;
+                     that is a different enum.)
 
         Raises:
             NotRunningError: If server is not running
@@ -568,19 +583,24 @@ class IedServer:
             if not node:
                 raise ControlHandlerError(f"control object '{object_ref}' not found in model")
 
-            if hasattr(iec61850, "ControlSubscriberForPython"):
-                ctrl_sub = iec61850.ControlSubscriberForPython()
-                ctrl_sub.setIedServer(self._server)
-                ctrl_sub.setControlObject(node)
+            if not hasattr(iec61850, "ControlSubscriberForPython"):
+                # Reporting success here would silently leave client control
+                # commands unhandled with no programmatic signal.
+                raise ControlHandlerError(
+                    "ControlSubscriberForPython not available in this build of the "
+                    "native bindings; cannot install a control handler"
+                )
 
-                ctrl_handler = _PyControlHandler(handler, object_ref)
-                ctrl_sub.setControlHandler(ctrl_handler)
-                ctrl_sub.subscribe()
+            ctrl_sub = iec61850.ControlSubscriberForPython()
+            ctrl_sub.setIedServer(self._server)
+            ctrl_sub.setControlObject(node)
 
-                self._control_subscribers[object_ref] = ctrl_sub
-                self._control_handlers[object_ref] = ctrl_handler
-            else:
-                logger.warning("ControlSubscriberForPython not available in SWIG bindings")
+            ctrl_handler = _PyControlHandler(handler, object_ref)
+            ctrl_sub.setControlHandler(ctrl_handler)
+            ctrl_sub.subscribe()
+
+            self._control_subscribers[object_ref] = ctrl_sub
+            self._control_handlers[object_ref] = ctrl_handler
 
             logger.info(f"Control handler installed for {object_ref}")
 
@@ -640,8 +660,9 @@ class IedServer:
 
         try:
             return iec61850.IedServer_getNumberOfOpenConnections(self._server)
-        except Exception:
-            return 0
+        except Exception as e:
+            # Don't silently report a healthy idle server on a native failure.
+            raise ServerError(f"Failed to read open connection count: {e}")
 
     def enable_connection_tracking(self, max_events: int = 256) -> None:
         """
@@ -782,7 +803,17 @@ class IedServer:
             logger.debug("stopping server during __del__: %s", e)
 
 
-class _PyControlHandler:
+# Resolve the SWIG director base at import time (plain object when the native
+# extension is absent, matching the pattern in mms/control.py and the other
+# handler modules). _PyControlHandler MUST subclass it: otherwise the
+# SWIG-generated director properties (_libiec61850_mms_value / _test /
+# _control_handler_result) don't exist on the instance, so trigger() reads
+# None/False for value and test and the handler's return value never reaches
+# the C layer — every client control gets the default result.
+_ControlHandlerBase = getattr(iec61850, "ControlHandlerForPython", object)
+
+
+class _PyControlHandler(_ControlHandlerBase):
     """
     Python-side control handler (SWIG director subclass).
 
@@ -791,14 +822,9 @@ class _PyControlHandler:
     """
 
     def __init__(self, callback: Callable, object_ref: str):
+        super().__init__()
         self._callback = callback
         self._object_ref = object_ref
-
-        if _HAS_IEC61850 and hasattr(iec61850, "ControlHandlerForPython"):
-            try:
-                iec61850.ControlHandlerForPython.__init__(self)
-            except Exception as e:
-                logger.debug("initializing ControlHandlerForPython: %s", e)
 
     def trigger(self):
         """Called by C++ subscriber when a control action arrives."""

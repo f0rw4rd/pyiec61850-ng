@@ -5,6 +5,116 @@ All notable changes to this project are documented here. Versioning follows
 
 ## 1.6.2.1
 
+### Fixed (code review — third pass: concurrency + type edges)
+- **TASE.2 InformationReport use-after-free**: `uninstall_information_report_handler`
+  only dropped Python references, freeing the C++ director while the native MMS
+  callback stayed installed — the next report dispatched into freed memory. It
+  now clears the native handler (`MmsConnection_setInformationReportHandler(…,
+  None, None)`) first, and `_cleanup` does the same on disconnect.
+- **TASE.2 state-monitor race**: the daemon monitor could call
+  `IedConnection_getState` on a handle `_cleanup` had already destroyed (when the
+  stop-join timed out). A lock now serializes the monitor's native call against
+  the destroy; the state-callback list is snapshotted before iteration.
+- **`MMS_UNSIGNED` values >32 bits were truncated**: `mms_value_to_python` decoded
+  unsigned with `toUint32` (low 32 bits only), corrupting 64-bit counters; now
+  uses `toInt64`. The TASE.2 read path (`_extract_primitive`) had the same 64-bit
+  integer/float truncation and returned garbage floats for octet-string/time
+  types — it now uses the wide accessors and defers other types to the canonical
+  converter.
+- **TASE.2 could not write 64-bit integers**: `_create_mms_value` used
+  `newIntegerFromInt32` unconditionally (OverflowError beyond ±2³¹); now selects
+  int32/int64 by magnitude, matching the MMS client.
+- **TASE.2 `PointValue.quality` vocabulary mismatch**: successful reads set
+  `quality` to `"VALID"`, but the exported constants and error paths use
+  `"GOOD"`/`"INVALID"`, so `pv.quality == QUALITY_GOOD` was never true. Now
+  normalized to the GOOD/INVALID vocabulary (detail remains in `pv.flags`).
+- **SBO select-expiry used the wall clock**: an NTP/clock step between
+  `select_device` and `operate_device` could revive an expired select or expire a
+  fresh one — a control-integrity hazard. Now uses `time.monotonic()`.
+- Documented that report callbacks run on the receive thread and must not issue
+  synchronous requests on the same connection (deadlock).
+
+### Fixed (code review — second pass)
+- **GOOSE `set_vlan()` was ignored**: `GoosePublisher_createEx` was called with
+  `useVlanTag=False`, so the configured 802.1Q VLAN tag was never emitted and
+  frames went out untagged. Now honors `set_vlan()`.
+- **Buffered-report / report-decode correctness**: report data-set members that
+  are structures (FCD: value+quality+timestamp — very common) decoded to `None`
+  because the report path used a private lossy converter; it now uses the
+  canonical `mms_value_to_python` (also fixes float64 truncation in reports).
+  `Report.timestamp` used local receive time even when the report carried its
+  own timestamp (now `ClientReport_getTimestamp`); `ReportEntry.reference` was
+  never populated so callers couldn't tell which attribute changed (now
+  `ClientReport_getDataReference`); and `Report.buf_overflow` read field
+  *presence* (`hasBufOvfl`) instead of the flag *value* (`getBufOvfl`).
+- **`direct_operate` broke later SBO on the same reference**: it permanently
+  switched the cached `ControlObjectClient` to the direct model, so a subsequent
+  `select()` on that ref failed. The model is now restored after the operate.
+- **TASE.2 quality was always reported GOOD**: DataFlags is an MMS BIT STRING,
+  but `_extract_quality` read it with `MmsValue_toInt32` (returns 0 for a
+  bitstring), masking SUSPECT/HELD/NOT_VALID and the source/normal-value bits —
+  a monitoring-safety bug. Now uses `MmsValue_getBitStringAsInteger`.
+- **Server control-result constants were wrong**: `set_control_handler` installs
+  a control handler whose return is a `ControlHandlerResult` (OK=1), but the
+  package exported `CONTROL_ACCEPTED=0` (a `CheckHandlerResult` name whose native
+  value is -1), so a handler returning it reported the command FAILED. Added
+  `CONTROL_RESULT_OK`/`FAILED`/`WAITING`, corrected `CONTROL_ACCEPTED` to -1 and
+  `CHECK_OK` accordingly, and fixed the docstring.
+- **`FileClient.rename_file` never worked**: it guarded on the non-existent
+  `IedConnection_renameFile`, so it always raised "not available". Rewritten to
+  use the MMS-layer `MmsConnection_fileRename`.
+- **TASE.2 InformationReport MmsValue leak**: libiec61850 transfers ownership of
+  the report value to the handler; `_PyInfoReportHandler.trigger` never freed it,
+  leaking a full structured value per received report. Now deleted in a finally.
+- **Log-query entryID use-after-free (regression from the first pass)**: the new
+  deep-free of the journal list released each entry's `entryID` while the parsed
+  result still held the raw proxy; the entryID is now cloned.
+- **SV publisher `ZeroDivisionError`**: `publish_samples` did `% smp_rate`
+  although `smp_rate == 0` is a valid "no rate" config; guarded.
+- **TASE.2 1996-edition timestamps ~1000x in the future**: the value is always
+  milliseconds (`getUtcTimeInMs`), but the 1996 branch treated it as seconds;
+  `_convert_timestamp` now treats its input as ms for every edition.
+- **`test_control_access` no longer writes to the device**: it called
+  `select_device` (which writes) during a documented passive probe — a hazard on
+  a live RTU. It now inspects the variable list read-only.
+- **Release-version guard**: `version.py` now rejects a git tag whose
+  libiec61850 component disagrees with `LIBIEC61850_VERSION`, so a wheel cannot
+  be mislabelled for a libiec61850 version it was not built against.
+
+### Fixed (code review — 40 findings)
+- **Native memory leaks / use-after-free**: the `MmsError` cleanup guard checked
+  for `MmsError_destroy`, but the binding only exports the upstream-typo'd
+  `MmsErrror_destroy` (three r's), so every read/write/identify leaked an
+  `MmsError` (MMS + TASE.2). Control `ctlVal` MmsValues, `ClientReportControlBlock`
+  handles from `getRCBValues`, `FileDirectoryEntry` filenames, GOOSE dataset
+  MmsValues, and the TASE.2 `ClientDataSet` from every dataset read were leaked;
+  `uninstall_report_handler` left the native handler installed (UAF on the next
+  report). All now freed through the guard contract.
+- **APIs that always failed** (mocked tests hid wrong call signatures): MMS log
+  queries, MMS and TASE.2 file download, and GOOSE/SV MAC-filtered subscribe
+  called binding functions with the wrong arity. Added native helpers
+  (`SVSubscriber_createWithDstMac`, `pyWrap_queryLogAfter/ByTime` handling the
+  `bool* moreFollows` out-param) and reworked the callers; file download now uses
+  the `MmsConnection_downloadFile` helper.
+- **Config silently ignored / wrong behavior**: `ServerConfig` (max_connections,
+  edition, file service, …) was dropped because `createWithConfig` was
+  unreachable and had no `tls` field — added the field and a typemap that allows
+  a NULL TLSConfiguration for the `*createWithConfig` functions. The SV publisher
+  ignored APPID/VLAN/MAC/smpRate; a default SV APPID of 0 filtered out all
+  standard streams (now required); unencodable GOOSE dataset entries were dropped,
+  shifting positions (now raise); RCB `purge_buf`/`entry_id` were ignored; a
+  `set_listener` after `start()` silently no-op'd; the TASE.2 conformance-block
+  bitmasks were bit-reversed; and the server's control handler didn't subclass
+  the SWIG director, so control callbacks received no value and their result was
+  discarded.
+- **Precision / correctness**: FLOAT64 reads and Int64/float writes were truncated
+  (now use `MmsValue_toDouble` / `newIntegerFromInt64` / `newDouble`);
+  `ClientStatistics.uptime_seconds` crashed on a naive/aware datetime mix while
+  connected; an unknown FC string silently resolved to ST (now raises); model
+  browsing and open-connection-count errors were masked; `_libload`'s preload
+  never matched the auditwheel-mangled library name; and a failed `start()`
+  leaked native handles and destroyed the loaded model (blocking restart).
+
 ### Changed
 - **Upgraded bundled libiec61850 from v1.6.1 to v1.6.2** (upstream security
   release, 2026-07-23). Upstream fixes multiple parser vulnerabilities

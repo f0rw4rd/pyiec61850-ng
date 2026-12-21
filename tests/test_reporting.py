@@ -546,5 +546,113 @@ class TestSetRCBValuesWriteError(unittest.TestCase):
                     reports.set_rcb_values("test", config)
 
 
+class TestRCBLifecycle(unittest.TestCase):
+    """RCB memory-safety and previously-ignored config fixes."""
+
+    def _make_mock_mms_client(self):
+        client = Mock()
+        client.is_connected = True
+        client._connection = Mock()
+        return client
+
+    def test_get_rcb_values_destroys_rcb(self):
+        """get_rcb_values must destroy the caller-owned ClientReportControlBlock."""
+        with patch("pyiec61850.mms.reporting._HAS_IEC61850", True):
+            with patch("pyiec61850.mms.reporting.iec61850") as mock_iec:
+                mock_iec.IED_ERROR_OK = 0
+                mock_rcb = Mock()
+                mock_iec.IedConnection_getRCBValues.return_value = (mock_rcb, 0)
+
+                from pyiec61850.mms.reporting import ReportClient
+
+                reports = ReportClient(self._make_mock_mms_client())
+                reports.get_rcb_values("myLD/LLN0$BR$brcb01")
+
+                mock_iec.ClientReportControlBlock_destroy.assert_called_once_with(mock_rcb)
+
+    def test_set_rcb_values_destroys_rcb(self):
+        """set_rcb_values must destroy the caller-owned ClientReportControlBlock."""
+        with patch("pyiec61850.mms.reporting._HAS_IEC61850", True):
+            with patch("pyiec61850.mms.reporting.iec61850") as mock_iec:
+                mock_iec.IED_ERROR_OK = 0
+                mock_rcb = Mock()
+                mock_iec.IedConnection_getRCBValues.return_value = (mock_rcb, 0)
+                mock_iec.IedConnection_setRCBValues.return_value = 0
+
+                from pyiec61850.mms.reporting import RCBConfig, ReportClient
+
+                reports = ReportClient(self._make_mock_mms_client())
+                reports.set_rcb_values("test", RCBConfig(rpt_ena=True))
+
+                mock_iec.ClientReportControlBlock_destroy.assert_called_once_with(mock_rcb)
+
+    def test_set_rcb_values_purge_buf(self):
+        """set_rcb_values must apply purge_buf and OR in RCB_ELEMENT_PURGE_BUF."""
+        with patch("pyiec61850.mms.reporting._HAS_IEC61850", True):
+            with patch("pyiec61850.mms.reporting.iec61850") as mock_iec:
+                mock_iec.IED_ERROR_OK = 0
+                mock_iec.RCB_ELEMENT_PURGE_BUF = 0x400
+                mock_rcb = Mock()
+                mock_iec.IedConnection_getRCBValues.return_value = (mock_rcb, 0)
+                mock_iec.IedConnection_setRCBValues.return_value = 0
+
+                from pyiec61850.mms.reporting import RCBConfig, ReportClient
+
+                reports = ReportClient(self._make_mock_mms_client())
+                reports.set_rcb_values("test", RCBConfig(purge_buf=True))
+
+                mock_iec.ClientReportControlBlock_setPurgeBuf.assert_called_once_with(
+                    mock_rcb, True
+                )
+                mask = mock_iec.IedConnection_setRCBValues.call_args[0][2]
+                self.assertTrue(mask & 0x400)
+
+    def test_set_rcb_values_entry_id(self):
+        """set_rcb_values must build an octet-string MmsValue for entry_id and free it."""
+        with patch("pyiec61850.mms.reporting._HAS_IEC61850", True):
+            with patch("pyiec61850.mms.reporting.iec61850") as mock_iec:
+                with patch("pyiec61850.mms.reporting.safe_mms_value_delete") as mock_del:
+                    mock_iec.IED_ERROR_OK = 0
+                    mock_iec.RCB_ELEMENT_ENTRY_ID = 0x200
+                    mock_rcb = Mock()
+                    mock_iec.IedConnection_getRCBValues.return_value = (mock_rcb, 0)
+                    mock_iec.IedConnection_setRCBValues.return_value = 0
+                    entry_val = Mock()
+                    mock_iec.MmsValue_newOctetString.return_value = entry_val
+
+                    from pyiec61850.mms.reporting import RCBConfig, ReportClient
+
+                    reports = ReportClient(self._make_mock_mms_client())
+                    reports.set_rcb_values("test", RCBConfig(entry_id=b"\x01\x02\x03"))
+
+                    mock_iec.MmsValue_newOctetString.assert_called_once_with(3, 3)
+                    self.assertEqual(mock_iec.MmsValue_setOctetStringOctet.call_count, 3)
+                    mock_iec.ClientReportControlBlock_setEntryId.assert_called_once_with(
+                        mock_rcb, entry_val
+                    )
+                    mask = mock_iec.IedConnection_setRCBValues.call_args[0][2]
+                    self.assertTrue(mask & 0x200)
+                    # The MmsValue we built is copied by setEntryId, so it must be freed.
+                    mock_del.assert_called_once_with(entry_val)
+
+    def test_uninstall_report_handler_uninstalls_native_first(self):
+        """uninstall_report_handler must call IedConnection_uninstallReportHandler."""
+        with patch("pyiec61850.mms.reporting._HAS_IEC61850", True):
+            with patch("pyiec61850.mms.reporting.iec61850") as mock_iec:
+                from pyiec61850.mms.reporting import ReportClient
+
+                client = self._make_mock_mms_client()
+                reports = ReportClient(client)
+                reports._handlers["myLD/LLN0$BR$brcb01"] = Mock()
+                reports._callbacks["myLD/LLN0$BR$brcb01"] = Mock()
+
+                reports.uninstall_report_handler("myLD/LLN0$BR$brcb01")
+
+                mock_iec.IedConnection_uninstallReportHandler.assert_called_once_with(
+                    client._connection, "myLD/LLN0$BR$brcb01"
+                )
+                self.assertNotIn("myLD/LLN0$BR$brcb01", reports._handlers)
+
+
 if __name__ == "__main__":
     unittest.main()

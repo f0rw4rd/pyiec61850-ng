@@ -249,19 +249,25 @@ class TestMmsErrorGuard(unittest.TestCase):
     """Test MmsErrorGuard context manager (Issue #1 fix)."""
 
     def test_uses_correct_destroy_function(self):
-        """Should use MmsError_destroy (2 r's), not MmsErrror_destroy (3 r's)."""
+        """Must call the real binding symbol MmsErrror_destroy (3 r's).
+
+        The binding exports the upstream-typo'd name; guarding on the
+        misspelling-corrected MmsError_destroy (2 r's) silently skipped every
+        free and leaked the MmsError.
+        """
         from pyiec61850.mms.utils import MmsErrorGuard
 
         with patch("pyiec61850.mms.utils._HAS_IEC61850", True):
             with patch("pyiec61850.mms.utils.iec61850") as mock_iec:
-                mock_iec.MmsError_destroy = Mock()
+                # Only the real (3-r) symbol exists on the binding.
+                del mock_iec.MmsError_destroy
+                mock_iec.MmsErrror_destroy = Mock()
                 mock_error = Mock()
 
                 with MmsErrorGuard(mock_error):
                     pass
 
-                # Correct function name (2 r's)
-                mock_iec.MmsError_destroy.assert_called_once_with(mock_error)
+                mock_iec.MmsErrror_destroy.assert_called_once_with(mock_error)
 
 
 class TestIdentityGuard(unittest.TestCase):

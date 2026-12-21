@@ -36,6 +36,7 @@ from .exceptions import (
     NotConnectedError,
     ReadError,
 )
+from .utils import safe_mms_value_delete
 
 logger = logging.getLogger(__name__)
 
@@ -207,6 +208,25 @@ class ReportClient:
             raise NotConnectedError()
         return self._mms_client._connection
 
+    @staticmethod
+    def _build_entry_id_value(entry_id: bytes) -> Any:
+        """Build an MMS octet-string MmsValue from EntryId bytes.
+
+        Returns the new MmsValue (caller owns it and must delete it), or None
+        if the binding lacks an octet-string constructor.
+        """
+        if not hasattr(iec61850, "MmsValue_newOctetString"):
+            logger.warning("MmsValue_newOctetString unavailable; skipping entry_id")
+            return None
+        data = bytes(entry_id)
+        size = len(data)
+        value = iec61850.MmsValue_newOctetString(size, size)
+        if not value:
+            return None
+        for i, octet in enumerate(data):
+            iec61850.MmsValue_setOctetStringOctet(value, i, octet)
+        return value
+
     def get_rcb_values(self, rcb_reference: str) -> RCBConfig:
         """
         Read Report Control Block configuration from server.
@@ -224,6 +244,7 @@ class ReportClient:
         """
         conn = self._get_connection()
         config = RCBConfig()
+        rcb_values = None
 
         try:
             result = iec61850.IedConnection_getRCBValues(conn, rcb_reference, None)
@@ -277,6 +298,14 @@ class ReportClient:
             raise
         except Exception as e:
             raise ReadError(f"Failed to read RCB {rcb_reference}: {e}")
+        finally:
+            # IedConnection_getRCBValues allocates a caller-owned
+            # ClientReportControlBlock; destroy it on every path to avoid leaking.
+            if rcb_values:
+                try:
+                    iec61850.ClientReportControlBlock_destroy(rcb_values)
+                except Exception as e:
+                    logger.debug("destroying RCB values: %s", e)
 
     def set_rcb_values(self, rcb_reference: str, config: RCBConfig) -> None:
         """
@@ -291,6 +320,7 @@ class ReportClient:
             ReportConfigError: If configuration fails
         """
         conn = self._get_connection()
+        rcb_values = None
 
         try:
             # Read current values first
@@ -345,6 +375,21 @@ class ReportClient:
                 iec61850.ClientReportControlBlock_setResv(rcb_values, config.resv)
                 parametersMask |= getattr(iec61850, "RCB_ELEMENT_RESV", 0x100)
 
+            if config.purge_buf is not None:
+                iec61850.ClientReportControlBlock_setPurgeBuf(rcb_values, config.purge_buf)
+                parametersMask |= getattr(iec61850, "RCB_ELEMENT_PURGE_BUF", 0x400)
+
+            if config.entry_id is not None:
+                # EntryId is an octet string; setEntryId copies/clones the value,
+                # so the MmsValue we build here is deleted after the call.
+                entry_id_value = self._build_entry_id_value(config.entry_id)
+                if entry_id_value is not None:
+                    try:
+                        iec61850.ClientReportControlBlock_setEntryId(rcb_values, entry_id_value)
+                        parametersMask |= getattr(iec61850, "RCB_ELEMENT_ENTRY_ID", 0x200)
+                    finally:
+                        safe_mms_value_delete(entry_id_value)
+
             # Write back to server
             error = iec61850.IedConnection_setRCBValues(conn, rcb_values, parametersMask, True)
 
@@ -361,6 +406,14 @@ class ReportClient:
             raise
         except Exception as e:
             raise ReportConfigError(rcb_reference, str(e))
+        finally:
+            # IedConnection_getRCBValues allocates a caller-owned
+            # ClientReportControlBlock; destroy it on every path to avoid leaking.
+            if rcb_values:
+                try:
+                    iec61850.ClientReportControlBlock_destroy(rcb_values)
+                except Exception as e:
+                    logger.debug("destroying RCB values: %s", e)
 
     def install_report_handler(
         self,
@@ -470,6 +523,18 @@ class ReportClient:
         Args:
             rcb_reference: Full RCB reference
         """
+        # Uninstall the native handler FIRST — dropping only the Python refs
+        # leaves libiec61850's callback pointing at freed state, which is a
+        # use-after-free the next time a report for this RCB arrives.
+        try:
+            conn = self._get_connection()
+            iec61850.IedConnection_uninstallReportHandler(conn, rcb_reference)
+        except NotConnectedError:
+            # Connection already gone — native handler is gone with it.
+            pass
+        except Exception as e:
+            logger.debug("uninstalling native report handler for %s: %s", rcb_reference, e)
+
         self._handlers.pop(rcb_reference, None)
         self._subscribers.pop(rcb_reference, None)
         self._callbacks.pop(rcb_reference, None)
@@ -477,9 +542,12 @@ class ReportClient:
 
     def uninstall_all_handlers(self) -> None:
         """Uninstall all report handlers."""
-        self._handlers.clear()
-        self._subscribers.clear()
-        self._callbacks.clear()
+        # Route through uninstall_report_handler so each native handler is torn
+        # down before its Python refs are dropped (same UAF fix as above). Union
+        # of all tracking dicts in case they drift out of sync.
+        references = set(self._handlers) | set(self._subscribers) | set(self._callbacks)
+        for rcb_reference in references:
+            self.uninstall_report_handler(rcb_reference)
         logger.info("All report handlers uninstalled")
 
     def __enter__(self) -> "ReportClient":
@@ -542,7 +610,17 @@ class _PyRCBHandler(_RCBHandlerBase):
             except Exception as e:
                 logger.debug("could not read has_timestamp: %s", e)
             try:
-                report.buf_overflow = iec61850.ClientReport_hasBufOvfl(client_report)
+                # hasBufOvfl only reports whether the field is present; the
+                # actual overflow flag is getBufOvfl.
+                if getattr(iec61850, "ClientReport_hasBufOvfl", None) and hasattr(
+                    iec61850, "ClientReport_getBufOvfl"
+                ):
+                    report.buf_overflow = bool(
+                        iec61850.ClientReport_hasBufOvfl(client_report)
+                        and iec61850.ClientReport_getBufOvfl(client_report)
+                    )
+                else:
+                    report.buf_overflow = bool(iec61850.ClientReport_getBufOvfl(client_report))
             except Exception as e:
                 logger.debug("could not read buf_overflow: %s", e)
             try:
@@ -567,11 +645,28 @@ class _PyRCBHandler(_RCBHandlerBase):
                                 )
                             except Exception as e:
                                 logger.debug("could not read reason_code: %s", e)
+                            # Populate which data attribute changed (was always
+                            # left blank, so callers couldn't identify entries).
+                            try:
+                                ref = iec61850.ClientReport_getDataReference(client_report, i)
+                                if ref:
+                                    entry.reference = ref
+                            except Exception as e:
+                                logger.debug("could not read data reference: %s", e)
                             report.entries.append(entry)
             except Exception as e:
                 logger.warning(f"Failed to parse report entries: {e}")
 
+            # Prefer the report's own timestamp when it carries one; fall back
+            # to receive time only when absent.
             report.timestamp = datetime.now(tz=timezone.utc)
+            try:
+                if report.has_timestamp and hasattr(iec61850, "ClientReport_getTimestamp"):
+                    ts_ms = iec61850.ClientReport_getTimestamp(client_report)
+                    if ts_ms:
+                        report.timestamp = datetime.fromtimestamp(ts_ms / 1000.0, tz=timezone.utc)
+            except Exception as e:
+                logger.debug("could not read report timestamp: %s", e)
 
             if self._callback:
                 try:
@@ -584,28 +679,19 @@ class _PyRCBHandler(_RCBHandlerBase):
 
 
 def _extract_mms_value(mms_value) -> Any:
-    """Extract a Python value from an MmsValue element."""
+    """Extract a Python value from an MmsValue element.
+
+    Delegates to the canonical converter, which handles structures (→dict),
+    arrays (→list), UTC time and float64 correctly. IEC 61850 report datasets
+    routinely contain FCD structures (value+quality+timestamp); the previous
+    local converter returned None for every structured/array/UTC entry and
+    truncated float64, so structured report members decoded to None.
+    """
     if not _HAS_IEC61850 or not mms_value:
         return None
     try:
-        mms_type = iec61850.MmsValue_getType(mms_value)
+        from .utils import mms_value_to_python
 
-        if mms_type == getattr(iec61850, "MMS_BOOLEAN", 2):
-            return iec61850.MmsValue_getBoolean(mms_value)
-        elif mms_type == getattr(iec61850, "MMS_INTEGER", 4):
-            return iec61850.MmsValue_toInt32(mms_value)
-        elif mms_type == getattr(iec61850, "MMS_UNSIGNED", 5):
-            return iec61850.MmsValue_toUint32(mms_value)
-        elif mms_type == getattr(iec61850, "MMS_FLOAT", 6):
-            return iec61850.MmsValue_toFloat(mms_value)
-        elif mms_type in (
-            getattr(iec61850, "MMS_VISIBLE_STRING", 8),
-            getattr(iec61850, "MMS_STRING", 13),
-        ):
-            return iec61850.MmsValue_toString(mms_value)
-        elif mms_type == getattr(iec61850, "MMS_BIT_STRING", 3):
-            return iec61850.MmsValue_getBitStringAsInteger(mms_value)
-        else:
-            return None
+        return mms_value_to_python(mms_value)
     except Exception:
         return None

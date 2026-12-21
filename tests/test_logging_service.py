@@ -120,36 +120,54 @@ class TestLogClient(unittest.TestCase):
         with patch("pyiec61850.mms.logging_service._HAS_IEC61850", True):
             with patch("pyiec61850.mms.logging_service.iec61850") as mock_iec:
                 mock_iec.IED_ERROR_OK = 0
-                # Return empty list (no entries)
-                mock_iec.IedConnection_queryLogAfter.return_value = (None, 0)
+                # The binding helper returns (journalList, moreFollows); an
+                # empty log is (None, False).
+                mock_iec.pyWrap_queryLogAfter.return_value = (None, False)
 
                 from pyiec61850.mms.logging_service import LogClient
 
                 client = self._make_mock_mms_client()
                 log_client = LogClient(client)
-                result = log_client.query_log_after("myLD/LLN0$log01", "001", 1000)
+                result = log_client.query_log_after("myLD/LLN0$log01", None, 1000)
 
                 self.assertEqual(result.entry_count, 0)
                 self.assertEqual(result.entries, [])
+                self.assertFalse(result.more_follows)
 
-    def test_query_log_after_error(self):
+    def test_query_log_after_more_follows(self):
         with patch("pyiec61850.mms.logging_service._HAS_IEC61850", True):
             with patch("pyiec61850.mms.logging_service.iec61850") as mock_iec:
                 mock_iec.IED_ERROR_OK = 0
-                mock_iec.IedConnection_queryLogAfter.return_value = (None, 7)
+                # moreFollows True is surfaced on the result.
+                mock_iec.pyWrap_queryLogAfter.return_value = (None, True)
+
+                from pyiec61850.mms.logging_service import LogClient
+
+                client = self._make_mock_mms_client()
+                log_client = LogClient(client)
+                result = log_client.query_log_after("myLD/LLN0$log01", None, 1000)
+
+                self.assertTrue(result.more_follows)
+
+    def test_query_log_after_missing_helper_raises(self):
+        # Old wheels without pyWrap_queryLogAfter must fail clearly, not with a
+        # confusing TypeError from the wrong-arity raw call.
+        with patch("pyiec61850.mms.logging_service._HAS_IEC61850", True):
+            with patch("pyiec61850.mms.logging_service.iec61850") as mock_iec:
+                del mock_iec.pyWrap_queryLogAfter
 
                 from pyiec61850.mms.logging_service import LogClient, LogQueryError
 
                 client = self._make_mock_mms_client()
                 log_client = LogClient(client)
                 with self.assertRaises(LogQueryError):
-                    log_client.query_log_after("test", "001", 0)
+                    log_client.query_log_after("test", None, 0)
 
     def test_query_log_by_time_success(self):
         with patch("pyiec61850.mms.logging_service._HAS_IEC61850", True):
             with patch("pyiec61850.mms.logging_service.iec61850") as mock_iec:
                 mock_iec.IED_ERROR_OK = 0
-                mock_iec.IedConnection_queryLogByTime.return_value = (None, 0)
+                mock_iec.pyWrap_queryLogByTime.return_value = (None, False)
 
                 from pyiec61850.mms.logging_service import LogClient
 
@@ -159,11 +177,10 @@ class TestLogClient(unittest.TestCase):
 
                 self.assertEqual(result.entry_count, 0)
 
-    def test_query_log_by_time_error(self):
+    def test_query_log_by_time_missing_helper_raises(self):
         with patch("pyiec61850.mms.logging_service._HAS_IEC61850", True):
             with patch("pyiec61850.mms.logging_service.iec61850") as mock_iec:
-                mock_iec.IED_ERROR_OK = 0
-                mock_iec.IedConnection_queryLogByTime.return_value = (None, 5)
+                del mock_iec.pyWrap_queryLogByTime
 
                 from pyiec61850.mms.logging_service import LogClient, LogQueryError
 
@@ -197,7 +214,7 @@ class TestLogClientCrashPaths(unittest.TestCase):
             with patch("pyiec61850.mms.logging_service.iec61850") as mock_iec:
                 mock_iec.IED_ERROR_OK = 0
                 mock_list = Mock()
-                mock_iec.IedConnection_queryLogAfter.return_value = (mock_list, 0)
+                mock_iec.pyWrap_queryLogAfter.return_value = (mock_list, False)
 
                 # Mock journal entry iteration
                 mock_entry_elem = Mock()
@@ -205,6 +222,9 @@ class TestLogClientCrashPaths(unittest.TestCase):
                 mock_entry_data = Mock()
                 mock_iec.LinkedList_getData.return_value = mock_entry_data
                 mock_iec.MmsJournalEntry_getEntryID.return_value = "entry001"
+                # entry_id is cloned (the entry is deep-freed after parsing);
+                # identity clone keeps the assertion readable.
+                mock_iec.MmsValue_clone.side_effect = lambda v: v
                 mock_iec.MmsJournalEntry_getOccurenceTime.return_value = 1704067200000
                 mock_iec.MmsJournalEntry_getJournalVariables.return_value = None
 
@@ -223,7 +243,7 @@ class TestLogClientCrashPaths(unittest.TestCase):
             with patch("pyiec61850.mms.logging_service.iec61850") as mock_iec:
                 mock_iec.IED_ERROR_OK = 0
                 mock_list = Mock()
-                mock_iec.IedConnection_queryLogByTime.return_value = (mock_list, 0)
+                mock_iec.pyWrap_queryLogByTime.return_value = (mock_list, False)
 
                 mock_entry_elem = Mock()
                 mock_iec.LinkedList_getNext.side_effect = [mock_entry_elem, None]
@@ -247,7 +267,7 @@ class TestLogClientCrashPaths(unittest.TestCase):
             with patch("pyiec61850.mms.logging_service.iec61850") as mock_iec:
                 mock_iec.IED_ERROR_OK = 0
                 mock_list = Mock()
-                mock_iec.IedConnection_queryLogAfter.return_value = (mock_list, 0)
+                mock_iec.pyWrap_queryLogAfter.return_value = (mock_list, False)
 
                 mock_elem1 = Mock()
                 mock_elem2 = Mock()
@@ -272,7 +292,7 @@ class TestLogClientCrashPaths(unittest.TestCase):
             with patch("pyiec61850.mms.logging_service.iec61850") as mock_iec:
                 mock_iec.IED_ERROR_OK = 0
                 mock_list = Mock()
-                mock_iec.IedConnection_queryLogAfter.return_value = (mock_list, 0)
+                mock_iec.pyWrap_queryLogAfter.return_value = (mock_list, False)
 
                 mock_entry_elem = Mock()
                 mock_var_elem = Mock()
@@ -317,7 +337,7 @@ class TestLogClientCrashPaths(unittest.TestCase):
             with patch("pyiec61850.mms.logging_service.iec61850") as mock_iec:
                 mock_iec.IED_ERROR_OK = 0
                 mock_list = Mock()
-                mock_iec.IedConnection_queryLogAfter.return_value = (mock_list, 0)
+                mock_iec.pyWrap_queryLogAfter.return_value = (mock_list, False)
 
                 # LinkedList_getNext raises on first call
                 mock_iec.LinkedList_getNext.side_effect = RuntimeError("parse crash")
@@ -336,8 +356,8 @@ class TestLogClientCrashPaths(unittest.TestCase):
         with patch("pyiec61850.mms.logging_service._HAS_IEC61850", True):
             with patch("pyiec61850.mms.logging_service.iec61850") as mock_iec:
                 mock_iec.IED_ERROR_OK = 0
-                # Direct return (not a tuple)
-                mock_iec.IedConnection_queryLogByTime.return_value = None
+                # pyWrap always returns (journalList, moreFollows).
+                mock_iec.pyWrap_queryLogByTime.return_value = (None, False)
 
                 from pyiec61850.mms.logging_service import LogClient
 
@@ -353,7 +373,7 @@ class TestLogClientCrashPaths(unittest.TestCase):
             with patch("pyiec61850.mms.logging_service.iec61850") as mock_iec:
                 mock_iec.IED_ERROR_OK = 0
                 mock_list = Mock()
-                mock_iec.IedConnection_queryLogAfter.return_value = (mock_list, 0)
+                mock_iec.pyWrap_queryLogAfter.return_value = (mock_list, False)
 
                 mock_entry_elem = Mock()
                 mock_var_elem = Mock()

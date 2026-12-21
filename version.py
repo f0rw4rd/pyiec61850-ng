@@ -42,6 +42,19 @@ def get_version():
     # Try to get version from git tag first
     git_version = get_git_tag_version()
     if git_version:
+        # The build always compiles against the hardcoded LIBIEC61850_VERSION
+        # (setup.py passes get_libiec61850_version(), which ignores the tag).
+        # A tag whose LIBIEC61850 component disagrees would produce a wheel
+        # labelled for a libiec61850 version it was not built against — the
+        # exact mislabelling issue #15 exists to prevent. Reject it early.
+        tag_prefix = ".".join(git_version.split(".")[:3])
+        if tag_prefix != LIBIEC61850_VERSION:
+            raise SystemExit(
+                f"Version mismatch: git tag '{git_version}' implies libiec61850 "
+                f"{tag_prefix}, but the build uses LIBIEC61850_VERSION="
+                f"{LIBIEC61850_VERSION}. Update LIBIEC61850_VERSION (and the "
+                f"pinned SHA) to match the tag, or fix the tag."
+            )
         return git_version
 
     # Fallback to hardcoded version

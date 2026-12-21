@@ -22,6 +22,8 @@ Example:
 """
 
 import logging
+import os
+import tempfile
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
@@ -40,6 +42,7 @@ from .exceptions import (
     MMSError,
     NotConnectedError,
 )
+from .utils import safe_mms_error_destroy
 
 logger = logging.getLogger(__name__)
 
@@ -154,6 +157,8 @@ class FileClient:
             FileError: If directory listing fails
         """
         conn = self._get_connection()
+        file_list = None
+        entry_data = []
 
         try:
             result = iec61850.IedConnection_getFileDirectory(conn, directory)
@@ -171,6 +176,9 @@ class FileClient:
                 while element:
                     data = iec61850.LinkedList_getData(element)
                     if data:
+                        # Remember each entry's data so it can be deep-freed below;
+                        # extract all fields BEFORE anything is destroyed.
+                        entry_data.append(data)
                         info = FileInfo()
                         try:
                             info.name = iec61850.FileDirectoryEntry_getFileName(data)
@@ -187,11 +195,6 @@ class FileClient:
                         files.append(info)
                     element = iec61850.LinkedList_getNext(element)
 
-                try:
-                    iec61850.LinkedList_destroy(file_list)
-                except Exception as e:
-                    logger.debug("destroying file list: %s", e)
-
             return files
 
         except NotConnectedError:
@@ -200,20 +203,37 @@ class FileClient:
             raise
         except Exception as e:
             raise FileError(f"Failed to list directory '{directory}': {e}")
+        finally:
+            # Each FileDirectoryEntry owns its fileName string; a plain
+            # LinkedList_destroy frees only the nodes and leaks every entry.
+            # Destroy each entry's data with FileDirectoryEntry_destroy, then
+            # free the node structure with LinkedList_destroyStatic (nodes only).
+            if file_list:
+                try:
+                    for data in entry_data:
+                        iec61850.FileDirectoryEntry_destroy(data)
+                    iec61850.LinkedList_destroyStatic(file_list)
+                except Exception as e:
+                    logger.debug("destroying file list: %s", e)
 
     def download_file(
         self,
         filename: str,
         max_size: int = DEFAULT_MAX_DOWNLOAD_SIZE,
+        local_path: Optional[str] = None,
     ) -> bytes:
         """
         Download a file from the server.
 
-        Uses MMS file open/read/close sequence.
+        Uses the C helper MmsConnection_downloadFile, which performs the whole
+        open/read/close sequence in C (the raw MmsConnection_fileRead needs a C
+        callback that cannot be built from Python) and writes to a local path.
 
         Args:
             filename: Name of the file to download
             max_size: Maximum file size in bytes (safety limit)
+            local_path: Optional local destination path. When omitted, the file
+                is downloaded to a temporary file which is removed before return.
 
         Returns:
             File contents as bytes
@@ -224,40 +244,42 @@ class FileClient:
             FileError: If download fails
         """
         conn = self._get_connection()
-        frsmId = None
 
+        mms_conn = iec61850.IedConnection_getMmsConnection(conn)
+        if not mms_conn:
+            raise FileError("Cannot get MMS connection for file download")
+
+        if not hasattr(iec61850, "MmsConnection_downloadFile"):
+            raise FileError("MMS file download API not available in SWIG bindings")
+
+        # Use a caller-supplied destination, or a temp file we clean up ourselves.
+        use_tempfile = local_path is None
+        if use_tempfile:
+            tmp = tempfile.NamedTemporaryFile(prefix="pyiec61850_dl_", delete=False)
+            local_path = tmp.name
+            tmp.close()
+
+        mms_error = iec61850.MmsError_create()
         try:
-            mms_conn = iec61850.IedConnection_getMmsConnection(conn)
-            if not mms_conn:
-                raise FileError("Cannot get MMS connection for file download")
-
-            if not hasattr(iec61850, "MmsConnection_fileOpen"):
-                raise FileError("MMS file open API not available in SWIG bindings")
-
-            # Open the file
-            result = iec61850.MmsConnection_fileOpen(mms_conn, filename, 0)
-
+            result = iec61850.MmsConnection_downloadFile(mms_conn, mms_error, filename, local_path)
             if isinstance(result, tuple):
-                frsmId = result[0]
-                error_val = result[-1] if len(result) > 1 else 0
-                if isinstance(error_val, int) and error_val != 0:
-                    raise FileError(f"Failed to open file '{filename}': error {error_val}")
-            else:
-                frsmId = result
+                result = result[0]
 
-            if frsmId is None or (isinstance(frsmId, int) and frsmId < 0):
-                raise FileNotFoundError(filename)
+            if not result:
+                raise FileError(f"Failed to download '{filename}'")
 
-            logger.info(f"Opened file '{filename}' (FRSM ID: {frsmId})")
+            try:
+                size = os.path.getsize(local_path)
+            except OSError as e:
+                raise FileError(f"Failed to download '{filename}': {e}")
 
-            # Note: MMS fileRead requires a C callback which cannot be
-            # easily created from Python. Return empty bytes and log warning.
-            data = b""
-            logger.warning(
-                "MMS fileRead requires C callback - file content cannot "
-                "be retrieved via current SWIG bindings"
-            )
+            if size > max_size:
+                raise FileError(f"File '{filename}' size {size} exceeds max_size {max_size}")
 
+            with open(local_path, "rb") as f:
+                data = f.read()
+
+            logger.info(f"Downloaded '{filename}' ({len(data)} bytes)")
             return data
 
         except NotConnectedError:
@@ -267,14 +289,12 @@ class FileClient:
         except Exception as e:
             raise FileError(f"Failed to download '{filename}': {e}")
         finally:
-            # Close file handle
-            if frsmId is not None and isinstance(frsmId, int) and frsmId >= 0:
+            safe_mms_error_destroy(mms_error)
+            if use_tempfile:
                 try:
-                    mms_conn = iec61850.IedConnection_getMmsConnection(conn)
-                    if mms_conn and hasattr(iec61850, "MmsConnection_fileClose"):
-                        iec61850.MmsConnection_fileClose(mms_conn, frsmId)
-                except Exception as e:
-                    logger.warning(f"Error closing file: {e}")
+                    os.unlink(local_path)
+                except OSError:
+                    pass
 
     def delete_file(self, filename: str) -> bool:
         """
@@ -328,18 +348,23 @@ class FileClient:
         """
         conn = self._get_connection()
 
+        # There is no IedConnection_renameFile in libiec61850; rename is only
+        # exposed at the MMS layer as MmsConnection_fileRename. The old
+        # hasattr(IedConnection_renameFile) guard was always False, so
+        # rename_file never worked on any wheel.
+        mms_conn = iec61850.IedConnection_getMmsConnection(conn)
+        if not mms_conn:
+            raise FileError("IedConnection has no MmsConnection")
+
+        mms_error = iec61850.MmsError_create()
         try:
-            if not hasattr(iec61850, "IedConnection_renameFile"):
-                raise FileError("File rename not available in SWIG bindings")
-
-            error = iec61850.IedConnection_renameFile(conn, old_name, new_name)
-
-            if isinstance(error, tuple):
-                error = error[-1]
-
-            if error != iec61850.IED_ERROR_OK:
-                raise FileError(f"Failed to rename '{old_name}' to '{new_name}': error {error}")
-
+            iec61850.MmsConnection_fileRename(mms_conn, mms_error, old_name, new_name)
+            code = iec61850.MmsError_getValue(mms_error)
+            if code != 0:
+                raise FileError(
+                    f"Failed to rename '{old_name}' to '{new_name}': "
+                    f"MMS error {iec61850.MmsError_toString(code)}"
+                )
             logger.info(f"Renamed '{old_name}' to '{new_name}'")
             return True
 
@@ -349,6 +374,8 @@ class FileClient:
             raise
         except Exception as e:
             raise FileError(f"Failed to rename '{old_name}': {e}")
+        finally:
+            safe_mms_error_destroy(mms_error)
 
     def __enter__(self) -> "FileClient":
         """Context manager entry."""

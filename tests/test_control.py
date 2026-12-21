@@ -542,6 +542,115 @@ class TestControlClientCrashPaths(unittest.TestCase):
                 self.assertNotIn("test", ctrl._control_objects)
 
 
+class TestControlCtlValLifecycle(unittest.TestCase):
+    """operate()/select_with_value() must delete the ctlVal MmsValue they create.
+
+    ControlObjectClient_operate/_selectWithValue do NOT take ownership, so the
+    created MmsValue must be freed on every path (success, rejection, exception).
+    """
+
+    def _make_mock_mms_client(self):
+        client = Mock()
+        client.is_connected = True
+        client._connection = Mock()
+        return client
+
+    def test_operate_success_deletes_ctlval(self):
+        with patch("pyiec61850.mms.control._HAS_IEC61850", True):
+            with patch("pyiec61850.mms.control.iec61850") as mock_iec:
+                with patch("pyiec61850.mms.control.safe_mms_value_delete") as mock_del:
+                    mock_iec.ControlObjectClient_create.return_value = Mock()
+                    mock_iec.ControlObjectClient_operate.return_value = True
+                    ctlval = Mock()
+                    mock_iec.MmsValue_newBoolean.return_value = ctlval
+
+                    from pyiec61850.mms.control import ControlClient
+
+                    ctrl = ControlClient(self._make_mock_mms_client())
+                    ctrl.operate("myLD/CSWI1.Pos", True)
+                    mock_del.assert_called_once_with(ctlval)
+
+    def test_operate_rejection_deletes_ctlval(self):
+        with patch("pyiec61850.mms.control._HAS_IEC61850", True):
+            with patch("pyiec61850.mms.control.iec61850") as mock_iec:
+                with patch("pyiec61850.mms.control.safe_mms_value_delete") as mock_del:
+                    mock_iec.ControlObjectClient_create.return_value = Mock()
+                    mock_iec.ControlObjectClient_operate.return_value = False
+                    mock_iec.ControlObjectClient_getLastApplError.return_value = 3
+                    ctlval = Mock()
+                    mock_iec.MmsValue_newBoolean.return_value = ctlval
+
+                    from pyiec61850.mms.control import ControlClient, OperateError
+
+                    ctrl = ControlClient(self._make_mock_mms_client())
+                    with self.assertRaises(OperateError):
+                        ctrl.operate("myLD/CSWI1.Pos", True)
+                    mock_del.assert_called_once_with(ctlval)
+
+    def test_select_with_value_rejection_deletes_ctlval(self):
+        with patch("pyiec61850.mms.control._HAS_IEC61850", True):
+            with patch("pyiec61850.mms.control.iec61850") as mock_iec:
+                with patch("pyiec61850.mms.control.safe_mms_value_delete") as mock_del:
+                    mock_iec.ControlObjectClient_create.return_value = Mock()
+                    mock_iec.ControlObjectClient_selectWithValue.return_value = False
+                    ctlval = Mock()
+                    mock_iec.MmsValue_newBoolean.return_value = ctlval
+
+                    from pyiec61850.mms.control import ControlClient, SelectError
+
+                    ctrl = ControlClient(self._make_mock_mms_client())
+                    with self.assertRaises(SelectError):
+                        ctrl.select_with_value("myLD/CSWI1.Pos", True)
+                    mock_del.assert_called_once_with(ctlval)
+
+
+class TestLastApplErrorProxy(unittest.TestCase):
+    """getLastApplError returns a LastApplError proxy (.error/.addCause), not an int.
+
+    Defines ``_make_handler`` so conftest skips this class when the native
+    extension is importable — constructing the real SWIG director and GC'ing it
+    would wedge in the C++ teardown (see the other director crash-path classes).
+    """
+
+    def _make_handler(self, callback=None):
+        from pyiec61850.mms.control import _PyCommandTermHandler
+
+        handler = _PyCommandTermHandler(callback or Mock(), "myLD/CSWI1.Pos")
+        handler._libiec61850_control_object_client = Mock()
+        return handler
+
+    def test_trigger_proxy_success(self):
+        handler = self._make_handler()
+
+        proxy = Mock()
+        proxy.error = 0
+        proxy.addCause = 0
+        with patch("pyiec61850.mms.control._HAS_IEC61850", True):
+            with patch("pyiec61850.mms.control.iec61850") as mock_iec:
+                mock_iec.ControlObjectClient_getLastApplError.return_value = proxy
+                handler.trigger()
+
+                result = handler._callback.call_args[0][0]
+                self.assertTrue(result.success)
+                self.assertEqual(result.last_error, 0)
+
+    def test_trigger_proxy_error(self):
+        handler = self._make_handler()
+
+        proxy = Mock()
+        proxy.error = 5
+        proxy.addCause = 2
+        with patch("pyiec61850.mms.control._HAS_IEC61850", True):
+            with patch("pyiec61850.mms.control.iec61850") as mock_iec:
+                mock_iec.ControlObjectClient_getLastApplError.return_value = proxy
+                handler.trigger()
+
+                result = handler._callback.call_args[0][0]
+                self.assertFalse(result.success)
+                self.assertEqual(result.last_error, 5)
+                self.assertEqual(result.add_cause, 2)
+
+
 class TestServerControlHandler(unittest.TestCase):
     """Test _PyControlHandler in server module."""
 

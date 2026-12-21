@@ -178,6 +178,38 @@ class TestGooseSubscriber(unittest.TestCase):
                 sub.set_listener(callback)
                 self.assertEqual(sub._listener, callback)
 
+    def test_set_listener_while_running_raises(self):
+        """set_listener after start() is a silent no-op in the C director, so it
+        must raise instead of appearing to work."""
+        with patch("pyiec61850.goose.subscriber._HAS_IEC61850", True):
+            with patch("pyiec61850.goose.subscriber.iec61850"):
+                from pyiec61850.goose import AlreadyStartedError, GooseSubscriber
+
+                sub = GooseSubscriber("eth0", "test")
+                sub._running = True
+                with self.assertRaises(AlreadyStartedError):
+                    sub.set_listener(Mock())
+
+    def test_start_sets_dst_mac_as_six_bytes(self):
+        """setDstMac is wrapped as six byte args, not a single bytes buffer."""
+        with patch("pyiec61850.goose.subscriber._HAS_IEC61850", True):
+            with patch("pyiec61850.goose.subscriber.iec61850") as mock_iec:
+                mock_sub = Mock()
+                mock_iec.GooseSubscriber_create.return_value = mock_sub
+                mock_iec.GooseReceiver_create.return_value = Mock()
+                mock_iec.GooseReceiver_isRunning.return_value = True
+
+                from pyiec61850.goose import GooseSubscriber
+
+                sub = GooseSubscriber("eth0", "test")
+                sub.set_dst_mac(b"\x01\x0c\xcd\x01\x00\x02")
+                self.addCleanup(sub.stop)
+                sub.start()
+
+                mock_iec.GooseSubscriber_setDstMac.assert_called_once_with(
+                    mock_sub, 0x01, 0x0C, 0xCD, 0x01, 0x00, 0x02
+                )
+
     def test_set_listener_not_callable(self):
         with patch("pyiec61850.goose.subscriber._HAS_IEC61850", True):
             with patch("pyiec61850.goose.subscriber.iec61850"):
@@ -880,7 +912,9 @@ class TestGoosePublisherCrashPaths(unittest.TestCase):
                 pub._publisher = Mock()
                 pub.publish([True, 42])
 
-                mock_iec.LinkedList_destroyDeep.assert_called_once()
+                # Deep-free must use the C helper (LinkedList_destroyDeep with a
+                # Python free-fn arg always raised TypeError against the binding).
+                mock_iec.LinkedList_destroyDeep_MmsValueDelete.assert_called_once()
 
     def test_publish_error_code_from_c(self):
         """GoosePublisher_publish returning non-zero must raise PublishError."""
@@ -907,7 +941,9 @@ class TestGoosePublisherCrashPaths(unittest.TestCase):
                 mock_iec.LinkedList_create.return_value = mock_list
                 mock_iec.MmsValue_newBoolean.return_value = Mock()
                 mock_iec.GoosePublisher_publish.return_value = 0
-                mock_iec.LinkedList_destroyDeep.side_effect = RuntimeError("no deep destroy")
+                mock_iec.LinkedList_destroyDeep_MmsValueDelete.side_effect = RuntimeError(
+                    "no deep destroy"
+                )
 
                 from pyiec61850.goose import GoosePublisher
 
@@ -944,6 +980,35 @@ class TestGoosePublisherCrashPaths(unittest.TestCase):
                 pub = GoosePublisher("eth0")
                 result = pub._create_mms_value({"unsupported": True})
                 self.assertIsNone(result)
+
+    def test_create_mms_value_large_int_uses_int64(self):
+        """A value outside int32 range must use the 64-bit constructor."""
+        with patch("pyiec61850.goose.publisher._HAS_IEC61850", True):
+            with patch("pyiec61850.goose.publisher.iec61850") as mock_iec:
+                from pyiec61850.goose import GoosePublisher
+
+                pub = GoosePublisher("eth0")
+                pub._create_mms_value(2**40)
+                mock_iec.MmsValue_newIntegerFromInt64.assert_called_once_with(2**40)
+                mock_iec.MmsValue_newIntegerFromInt32.assert_not_called()
+
+    def test_publish_unencodable_value_raises_not_dropped(self):
+        """A value that cannot be encoded must raise, never be silently dropped
+        (dropping one entry shifts every later data-set position)."""
+        with patch("pyiec61850.goose.publisher._HAS_IEC61850", True):
+            with patch("pyiec61850.goose.publisher.iec61850") as mock_iec:
+                mock_iec.LinkedList_create.return_value = Mock()
+                mock_iec.MmsValue_newBoolean.return_value = Mock()
+
+                from pyiec61850.goose import GoosePublisher, PublishError
+
+                pub = GoosePublisher("eth0")
+                pub._running = True
+                pub._publisher = Mock()
+                with self.assertRaises(PublishError):
+                    pub.publish([True, object()])
+                # The value list is still freed on the error path.
+                mock_iec.LinkedList_destroyDeep_MmsValueDelete.assert_called_once()
 
     def test_increase_st_num_not_started(self):
         """increase_st_num when not started must raise NotStartedError."""

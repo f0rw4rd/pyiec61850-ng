@@ -42,10 +42,18 @@ class TestServerImports(unittest.TestCase):
 
     def test_import_constants(self):
         from pyiec61850.server import (
+            CHECK_OK,
             CONTROL_ACCEPTED,
+            CONTROL_RESULT_FAILED,
+            CONTROL_RESULT_OK,
         )
 
-        self.assertEqual(CONTROL_ACCEPTED, 0)
+        # Control-handler results (ControlHandlerResult): accept == OK == 1.
+        self.assertEqual(CONTROL_RESULT_OK, 1)
+        self.assertEqual(CONTROL_RESULT_FAILED, 0)
+        # Check-handler accept (CheckHandlerResult) is -1, not 0.
+        self.assertEqual(CONTROL_ACCEPTED, -1)
+        self.assertEqual(CHECK_OK, -1)
 
 
 class TestServerConfig(unittest.TestCase):
@@ -124,9 +132,10 @@ class TestIedServer(unittest.TestCase):
                 mock_model = Mock()
                 mock_iec.ConfigFileParser_createModelFromConfigFileEx.return_value = mock_model
                 mock_server = Mock()
-                # Default ServerConfig has tls=None, so start() uses the plain
-                # IedServer_create path (createWithConfig requires a TLS config).
-                mock_iec.IedServer_create.return_value = mock_server
+                # start() now always applies the IedServerConfig via
+                # createWithConfig (tls may be None). The typemap permits a NULL
+                # TLSConfiguration there, so no TLS is required.
+                mock_iec.IedServer_createWithConfig.return_value = mock_server
                 mock_iec.IedServer_isRunning.return_value = True
 
                 from pyiec61850.server import IedServer
@@ -137,6 +146,8 @@ class TestIedServer(unittest.TestCase):
                 self.assertTrue(srv.is_running)
                 self.assertEqual(srv.port, 8102)
                 mock_iec.IedServer_start.assert_called_once_with(mock_server, 8102)
+                # config is passed with tls=None (default ServerConfig)
+                self.assertIsNone(mock_iec.IedServer_createWithConfig.call_args[0][1])
 
     def test_start_already_running(self):
         with patch("pyiec61850.server.server._HAS_IEC61850", True):
@@ -626,8 +637,8 @@ class TestIedServerCrashPaths(unittest.TestCase):
                 with self.assertRaises(NotRunningError):
                     srv.get_number_of_open_connections()
 
-    def test_get_number_of_open_connections_exception_returns_zero(self):
-        """get_number_of_open_connections exception must return 0."""
+    def test_get_number_of_open_connections_exception_raises(self):
+        """A native failure must raise ServerError, not be masked as 0 clients."""
         with patch("pyiec61850.server.server._HAS_IEC61850", True):
             with patch("pyiec61850.server.server.iec61850") as mock_iec:
                 mock_iec.IedModel_createFromConfigFile.return_value = Mock()
@@ -635,12 +646,12 @@ class TestIedServerCrashPaths(unittest.TestCase):
                 mock_iec.IedServer_isRunning.return_value = True
                 mock_iec.IedServer_getNumberOfOpenConnections.side_effect = RuntimeError("fail")
 
-                from pyiec61850.server import IedServer
+                from pyiec61850.server import IedServer, ServerError
 
                 srv = IedServer("model.cfg")
                 srv.start()
-                count = srv.get_number_of_open_connections()
-                self.assertEqual(count, 0)
+                with self.assertRaises(ServerError):
+                    srv.get_number_of_open_connections()
 
 
 class TestConnectionRecordParsing(unittest.TestCase):

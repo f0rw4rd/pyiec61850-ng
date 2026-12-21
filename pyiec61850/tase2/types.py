@@ -7,7 +7,7 @@ data points, transfer sets, and bilateral tables.
 """
 
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from .constants import (
@@ -685,7 +685,16 @@ class ClientStatistics:
     def uptime_seconds(self) -> float:
         if self.connect_time is None:
             return 0.0
-        end = self.disconnect_time or datetime.now()
+        # connect_time is set as timezone-aware (UTC); a naive datetime.now()
+        # here raised "can't subtract offset-naive and offset-aware" while the
+        # client was still connected (disconnect_time is None). Match the
+        # aware-ness of connect_time.
+        if self.disconnect_time is not None:
+            end = self.disconnect_time
+        elif self.connect_time.tzinfo is not None:
+            end = datetime.now(tz=timezone.utc)
+        else:
+            end = datetime.now()
         return (end - self.connect_time).total_seconds()
 
     def to_dict(self) -> Dict[str, Any]:
