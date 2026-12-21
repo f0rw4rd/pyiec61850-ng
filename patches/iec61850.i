@@ -1022,7 +1022,7 @@ void GooseSubscriber_setDstMac(GooseSubscriber subscriber,
 #include "sv_subscriber.h"
 %}
 /* Deprecated SV aliases: declared in the headers but NOT compiled into the
- * v1.6.x library (checked against v1.6.1 and v1.6.2). Without these %ignore's
+ * v1.6.x library (checked against v1.6.1 through v1.6.3). Without these %ignore's
  * SWIG emits wrappers that reference
  * undefined symbols, so `import pyiec61850.pyiec61850` fails to load with
  * "undefined symbol: SampledValuesPublisher_create". Use the real SVPublisher_*

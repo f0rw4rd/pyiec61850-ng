@@ -3,6 +3,29 @@
 All notable changes to this project are documented here. Versioning follows
 `LIBIEC61850_VERSION.REVISION` (see `version.py`).
 
+## 1.6.3.1
+
+### Changed
+- **Upgraded bundled libiec61850 from v1.6.2 to v1.6.3** (pinned at
+  852d5ec6). Upstream release is mostly bug and vulnerability fixes: ACSE
+  authentication bypass via AARE (LIB61850-693), MMS requests processed
+  before association (LIB61850-638), ISO presentation OOB reads
+  (LIB61850-684), ObtainFile served without a pending request
+  (LIB61850-688) and uninitialized-memory disclosure (LIB61850-686),
+  several MMS client response-parser bounds checks, RCB/dataset
+  use-after-frees and server report/shutdown races, BER/ASN.1 length and
+  integer decoding fixes, R-Session signature-verification bypass
+  (LIB61850-680). See upstream's CHANGELOG for the full list.
+- New upstream API `TLSConfiguration_setHandshakeTimeout` (initial TLS
+  handshake limit, default 10 s) is exposed through the raw bindings.
+- Upstream raised the ISO server socket wait timeout from 1 ms to 10 ms
+  (less CPU, possibly slightly higher report latency).
+- `patches/tls_insecure.patch` rebased onto v1.6.3 (context change only).
+
+### Removed
+- `patches/goose_receiver_fixes.patch`: both backported fixes (#603
+  off-by-one frame-length check, LIB61850-440 OOB read) are part of v1.6.3.
+
 ## 1.6.2.1
 
 ### Changed

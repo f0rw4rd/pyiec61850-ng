@@ -15,7 +15,7 @@
 ARG MANYLINUX_IMAGE=quay.io/pypa/manylinux_2_28_x86_64
 FROM ${MANYLINUX_IMAGE} AS builder
 
-ARG LIBIEC61850_VERSION=v1.6.2
+ARG LIBIEC61850_VERSION=v1.6.3
 ARG LIBIEC61850_PINNED_SHA=
 ARG MBEDTLS_SHA256=
 ARG PACKAGE_VERSION=0.0.0
@@ -75,13 +75,6 @@ COPY patches/svHandler.hpp /build/libiec61850/pyiec61850/eventHandlers/svHandler
 COPY patches/tls_insecure.patch /build/patches/tls_insecure.patch
 RUN cd /build/libiec61850 && git apply /build/patches/tls_insecure.patch && \
     grep -q "TLSConfiguration_setInsecure" hal/inc/tls_config.h
-
-# Backport two post-v1.6.2 upstream GOOSE receiver fixes (off-by-one length
-# check that drops every unpadded frame, and an OOB-read regression in
-# parseGoosePayload). Drop with the next upstream release.
-COPY patches/goose_receiver_fixes.patch /build/patches/goose_receiver_fixes.patch
-RUN cd /build/libiec61850 && git apply /build/patches/goose_receiver_fixes.patch && \
-    grep -q "numbytes < length + headerLength" src/goose/goose_receiver.c
 
 # Building an extension needs only the Python headers (Development.Module), not
 # an embeddable libpython. manylinux interpreters ship no shared libpython, so

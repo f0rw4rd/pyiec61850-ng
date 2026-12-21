@@ -14,7 +14,7 @@ import subprocess
 import sys
 
 # Fallback version configuration (used when no git tag available)
-LIBIEC61850_VERSION = "1.6.2"  # Static libiec61850 version we build against
+LIBIEC61850_VERSION = "1.6.3"  # Static libiec61850 version we build against
 PACKAGE_REVISION = 1  # Our package revision - increment for bug fixes, rebuilds, etc.
 
 

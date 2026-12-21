@@ -17,8 +17,8 @@ permissions:
   contents: read
 
 env:
-  # Known-good commit SHA for libiec61850 v1.6.2
-  LIBIEC61850_PINNED_SHA: 'f0f797bf955da763353f7081c892a1ff6b55e5a1'
+  # Known-good commit SHA for libiec61850 v1.6.3
+  LIBIEC61850_PINNED_SHA: '852d5ec6b7b434e9c7ddd1869a1959482cbe41a8'
   # SHA256 of mbedTLS v3.6.0 source tarball
   MBEDTLS_SHA256: '32c500e73ee878e193e7d66bf5e4c34fb42bb968a6c9f9488aa466b16f6f3bff'
   # SHA256 of Npcap SDK v1.16 (Windows builds only)
@@ -160,9 +160,9 @@ jobs:
       - name: Activate MSVC developer environment
         uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756  # v1.13.0
 
-      - name: Clone libiec61850 v1.6.2
+      - name: Clone libiec61850 v1.6.3
         run: |
-          git clone --depth 50 --branch v1.6.2 https://github.com/mz-automation/libiec61850.git
+          git clone --depth 50 --branch v1.6.3 https://github.com/mz-automation/libiec61850.git
           cd libiec61850
           $actual_sha = git rev-parse HEAD
           if ($actual_sha -ne "${{ env.LIBIEC61850_PINNED_SHA }}") {
@@ -206,11 +206,6 @@ jobs:
           cd libiec61850 && git apply ../patches/tls_insecure.patch
           grep -q "TLSConfiguration_setInsecure" hal/inc/tls_config.h
           echo "TLS insecure patch applied"
-          # Backport post-v1.6.2 GOOSE receiver fixes (off-by-one frame-length
-          # check + OOB-read regression). Drop with the next upstream release.
-          git apply ../patches/goose_receiver_fixes.patch
-          grep -q "numbytes < length + headerLength" src/goose/goose_receiver.c
-          echo "GOOSE receiver fixes applied"
 
       - name: Cache Npcap SDK
         id: npcap-cache
